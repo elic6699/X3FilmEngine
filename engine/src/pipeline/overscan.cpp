@@ -27,7 +27,9 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <iterator>
 
+#include "gate_edges.h"
 #include "pipeline.hpp"
 #include "spectral.hpp"
 #include "timer.hpp"
@@ -69,7 +71,11 @@ enum OsP : int {
     P_PERF_JIT,            // punch tolerances' scale (0: x 1)
     P_NB_PREV, P_NB_NEXT,  // > 0: the frame before / after, this far along (same picture)
     P_HOLES,               // 1: the film has perforations (135 layout OR a cine gauge)
-    P_COUNT = 270
+    // FrameMatter Build 4: measured gate silhouettes. The four 1024-sample
+    // inward-offset strips follow the flag; each is in film mm, already scaled
+    // and depth-multiplied by the host side.
+    P_MEASURED_GATE, P_GATE_EDGE_DATA,
+    P_COUNT = P_GATE_EDGE_DATA + 4 * kMeasuredGateSamples
 };
 constexpr int kMaxLeaks = 12;
 // How far past each long edge of the film a strip scan reaches, mm.
@@ -561,9 +567,9 @@ bool Pipeline::overscan_layout(uint32_t frame_w, uint32_t frame_h, std::string& 
     const Format* fmt = find_format(o.format);
     if (!fmt) { error = "overscan: unknown format '" + o.format + "' (" + kFormatNames + ")"; return false; }
     if (o.mode != "strip" && o.mode != "filed") { error = "overscan: unknown mode '" + o.mode + "' (strip, filed)"; return false; }
-    bool family_ok = o.gate == "auto";
+    bool family_ok = o.gate == "auto" || o.gate == "sampled";
     for (const char* f : kGateFamilies) family_ok = family_ok || o.gate == f;
-    if (!family_ok) { error = "overscan: unknown gate '" + o.gate + "' (auto, square, rounded, eared, shouldered, kicked)"; return false; }
+    if (!family_ok) { error = "overscan: unknown gate '" + o.gate + "' (auto, sampled, square, rounded, eared, shouldered, kicked)"; return false; }
     if (o.holes != "white" && o.holes != "black") { error = "overscan: unknown holes '" + o.holes + "' (white, black)"; return false; }
     if (o.carrier != "none" && o.carrier != "black" && o.carrier != "open") {
         error = "overscan: unknown carrier '" + o.carrier + "' (none, black, open)";
@@ -668,7 +674,27 @@ bool Pipeline::overscan_layout(uint32_t frame_w, uint32_t frame_h, std::string& 
             family = fams[size_t(rg.uni(0.0, double(fams.size()))) % fams.size()];
         }
         // 全宽曝光没有相机片门：片门形状控件在这一档不参与（片基整幅开放）。
-        if (!full_width) gate_shape(L, family, fmt->perforated, rg);
+        if (!full_width && family == "sampled") {
+            // Measured gate (FrameMatter Build 4): four edge silhouettes drawn
+            // independently from the gate seed, each cropped to a random
+            // window of 1/n of its length. The gate-only seed falls back to the
+            // frame seed when zero, preserving old photos exactly.
+            L.gate_family = "sampled";
+            const uint64_t gate_seed = o.gate_seed == 0 ? frm : uint64_t(o.gate_seed);
+            Rng measured(stream(gate_seed, kFrame, 23)), windows(stream(gate_seed, kFrame, 24));
+            L.measured_span = 1.0 / o.gate_sample_divisor;
+            for (int side = 0; side < 4; ++side) {
+                std::vector<int> choices;
+                for (int i = 0; i < int(std::size(kMeasuredGateEdges)); ++i)
+                    if (kMeasuredGateEdges[i].side == side) choices.push_back(i);
+                L.measured_edges[side] = choices[size_t(measured.uni(0.0, double(choices.size()))) % choices.size()];
+                L.measured_starts[side] = windows.uni(0.0, 1.0 - L.measured_span);
+                L.gate_r[side] = 0.03 * std::min(L.gate_along / 36.0, L.gate_across / 24.0);
+                for (double& a : L.wob_a[side]) a = 0.0;
+            }
+        } else if (!full_width) {
+            gate_shape(L, family, fmt->perforated, rg);
+        }
     }
     // API-SPEC §24: a cine camera's own mechanics -- tighter gate radii and
     // roughness at the smaller gauges; mech >= 0.5 keeps its imprint quads.
@@ -947,6 +973,30 @@ void Pipeline::overscan_params_block(std::vector<float>& P) const {
     for (int c = 0; c < 3; ++c) P[P_HOLE_C + c] = float(L.hole_cmy[c]);
     P[P_FLARE_AMP] = float(L.flare_amp); P[P_FLARE_WIDTH] = float(L.flare_width);
     for (int k = 0; k < 4; ++k) P[P_GATE_R + k] = float(L.gate_r[k]);
+    if (L.measured_edges[0] >= 0) {
+        // The saved silhouettes are normalised to a 36x24 reference opening;
+        // scale them to this gate and apply the continuous depth multiplier.
+        P[P_MEASURED_GATE] = 1.0f;
+        const float scale = float(std::min(L.gate_along / 36.0, L.gate_across / 24.0)) *
+                            float(params_.film_render.overscan.gate_depth);
+        for (int side = 0; side < 4; ++side) {
+            const auto& edge = kMeasuredGateEdges[L.measured_edges[side]];
+            for (int k = 0; k < kMeasuredGateSamples; ++k) {
+                if (L.measured_span == 1.0) {
+                    P[P_GATE_EDGE_DATA + side * kMeasuredGateSamples + k] = edge.offset[k] * scale;
+                    continue;
+                }
+                const double u = double(k) / (kMeasuredGateSamples - 1);
+                const double x = (L.measured_starts[side] + u * L.measured_span) * (kMeasuredGateSamples - 1);
+                const int a = std::min(int(x), kMeasuredGateSamples - 2);
+                const double v = edge.offset[a] + (edge.offset[a + 1] - edge.offset[a]) * (x - a);
+                // Taper the cropped endpoints so independently sampled sides
+                // join seamlessly at the corners.
+                const double join = std::clamp(std::min(u, 1.0 - u) / 0.02, 0.0, 1.0);
+                P[P_GATE_EDGE_DATA + side * kMeasuredGateSamples + k] = float(v * scale * join);
+            }
+        }
+    }
     const size_t nq = std::min<size_t>(L.quads.size(), kMaxQuads);
     P[P_N_Q] = float(nq);
     for (size_t k = 0; k < nq; ++k) {
@@ -1678,7 +1728,12 @@ void imprint_groups(const OverscanLayout& L, const Params& params, double frame_
         // to the perforations; `n0` is which frame this is.
         // The owner's number when set (`overscan_frame_number`), else the seed's.
         const int n0 = o.frame_number > 0 ? o.frame_number : 1 + int(uint64_t(uint32_t(o.frame_seed)) % 34u);
-        const double grid0 = L.perf_phase + 0.62;
+        // Whole holes change which marks land in the frame without moving the
+        // hole grid or its seeded rim, halo and wear. Another Frame (换一格)
+        // randomizes this saved offset on 135, so the edge print travels along
+        // the perforations while the gate and holes stay put.
+        const double print_origin = L.perf_phase + o.roll_offset * L.perf_pitch;
+        const double grid0 = print_origin + 0.62;
         // Discs 0.114 mm across on a 0.1155 x 0.0984 mm grid cover 0.9 of the
         // area a solid mark would (0.74 on 120's larger grid): a band that is all dots is exposed that much
         // more, so the print is as dense as the strip it was measured on.
@@ -1831,7 +1886,7 @@ void imprint_groups(const OverscanLayout& L, const Params& params, double frame_
                 // +3.5: with the camera's phase pinned (above) the number starts
                 // 0-1.5 mm into the frame, as "27" does on RDPIII.png (RVP50.png
                 // was shot on a camera loaded half a frame off; Provia's is used).
-                const double sn = L.perf_phase + 0.56 + 3.5 + 19.0 * m;
+                const double sn = print_origin + 0.56 + 3.5 + 19.0 * m;
                 if (!a_half) {
                     const std::string n = std::to_string(num);
                     dot_text(n, kFaceNumbers, kDotS, kDotT, kDot, 4.0, sn, 1.80, &top.ops);
@@ -1875,7 +1930,7 @@ void imprint_groups(const OverscanLayout& L, const Params& params, double frame_
                 // codes with their tops 1.95 mm from the edge. Their face (the
                 // name's, bold), "N" and "NA" and which gap holds which
                 // (Kodak's order, turned) are not measured.
-                const double c = L.perf_phase + kIlfordCode + 19.0 * (m + 1);   // where the code starts, in s
+                const double c = print_origin + kIlfordCode + 19.0 * (m + 1);   // where the code starts, in s
                 const size_t t0 = top.ops.size(), b0 = bot.ops.size();
                 dx_code(0.0, num, a_half, top.ops);
                 if (a_half) {
@@ -1921,7 +1976,7 @@ void imprint_groups(const OverscanLayout& L, const Params& params, double frame_
                 // 1.63 x 1.03, "12A" 1.12 tall, all within 0.1 mm of them.
                 const int f = (m >= 0) ? m / 2 : -((1 - m) / 2);   // floor(m / 2)
                 const bool numbered = (m - 2 * f) == 0;
-                const double sN = L.perf_phase + 6.34 + 19.0 * (2 * f);
+                const double sN = print_origin + 6.34 + 19.0 * (2 * f);
                 const int num = n0 + f;
                 auto mono = [&](const std::string& tx, double cap, double hs, double s0, double base) {
                     Op op;

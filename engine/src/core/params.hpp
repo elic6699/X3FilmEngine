@@ -187,6 +187,13 @@ struct OverscanParams {
     std::string mode = "strip";      // strip (the whole film width) | filed (a sliver of rebate)
     int camera_seed = 1;
     int frame_seed = 1;
+    int roll_offset = 0;             // whole perforations of 135 factory-print offset
+    // FrameMatter Build 4 measured gates: an independent gate-only seed (0 =
+    // follow the frame seed), a saved sample length (1/1 to 1/4 of each edge)
+    // and a continuous inward-depth multiplier. Legacy gate families ignore
+    // all three.
+    int gate_seed = 0, gate_sample_divisor = 1;
+    double gate_depth = 1.0;
     double fog = 1.0;                // edge fog from the spool, 0 = none
     double leaks = 0.0;              // spool light leaks, 0 = none
     std::string edge_text;           // the manufacturer's edge print; the app decides real vs display names

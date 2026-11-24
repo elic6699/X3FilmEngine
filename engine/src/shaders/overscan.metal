@@ -44,7 +44,9 @@ enum : uint {
     P_PERF_JIT,            // punch tolerance scale (0: x 1)
     P_NB_PREV, P_NB_NEXT,  // > 0: the frame before / after, this far along (same picture)
     P_HOLES,               // 1: the film has perforations (135 layout OR a cine gauge)
-    P_COUNT = 270
+    // FrameMatter Build 4: measured gate silhouettes, 1024 inward offsets per side.
+    P_MEASURED_GATE, P_GATE_EDGE_DATA,
+    P_COUNT = P_GATE_EDGE_DATA + 4 * 1024
 };
 constant uint kQStride = 10u;
 
@@ -102,6 +104,12 @@ static float gate_sdf(float2 st, device const float* P) {
     if (qs > qt) { side = ds > 0.0f ? 1u : 3u; along = dt + hh; len = 2.0f * hh; }
     else         { side = dt > 0.0f ? 2u : 0u; along = ds + hw; len = 2.0f * hw; }
     const float u = clamp(along / len, 0.0f, 1.0f);
+    if (P[P_MEASURED_GATE] > 0.5f) {
+        const float x = u * 1023.0f;
+        const uint k = min(uint(x), 1022u);
+        device const float* edge = P + P_GATE_EDGE_DATA + side * 1024u;
+        return d + mix(edge[k], edge[k + 1u], x - float(k));
+    }
     float w = 0.0f;
     for (uint k = 0; k < 3u; ++k)
         w += P[P_WOB_A + side * 3u + k] * sin(float(k + 1u) * M_PI_F * u + P[P_WOB_PH + side * 3u + k]);

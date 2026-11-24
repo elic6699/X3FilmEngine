@@ -153,6 +153,14 @@ const SchemaField kFields[] = {
     {"overscan_mode",            "film_render.overscan.mode",             S, SHOOT, false, 0, 0, false},
     {"overscan_camera_seed",     "film_render.overscan.camera_seed",      I, SHOOT, true, 0.0, 2147483647.0, false},
     {"overscan_frame_seed",      "film_render.overscan.frame_seed",       I, SHOOT, true, 0.0, 2147483647.0, false},
+    // FrameMatter Build 4: a saved 135 factory-print offset in whole
+    // perforations, and the measured gate's own seed, sample length and
+    // continuous depth. Additive and non-live; legacy renders keep their
+    // defaults exactly.
+    {"overscan_roll_offset",     "film_render.overscan.roll_offset",      I, SHOOT, true, -4, 3, false},
+    {"overscan_gate_seed",       "film_render.overscan.gate_seed",        I, SHOOT, true, 0, 2147483647.0, false},
+    {"overscan_gate_depth",      "film_render.overscan.gate_depth",       F, SHOOT, true, 1, 4, false},
+    {"overscan_gate_sample_divisor", "film_render.overscan.gate_sample_divisor", I, SHOOT, true, 1, 4, false},
     {"overscan_fog",             "film_render.overscan.fog",              F, SHOOT, true, 0.0, 4.0, false},
     {"overscan_leaks",           "film_render.overscan.leaks",            F, SHOOT, true, 0.0, 4.0, false},
     {"overscan_edge_text",       "film_render.overscan.edge_text",        S, SHOOT, false, 0, 0, false},
@@ -283,6 +291,7 @@ double* float_slot(Params& p, const std::string& path) {
     if (path == "camera.scene_latitude.b_shadow_room") return &p.camera.scene_latitude.b_shadow_room;
     if (path == "film_render.halation.scatter_amount") return &p.film_render.halation.scatter_amount;
     if (path == "film_render.grain.amount") return &p.film_render.grain.amount;
+    if (path == "film_render.overscan.gate_depth") return &p.film_render.overscan.gate_depth;
     if (path == "film_render.overscan.fog") return &p.film_render.overscan.fog;
     if (path == "film_render.overscan.leaks") return &p.film_render.overscan.leaks;
     if (path == "film_render.overscan.f_number") return &p.film_render.overscan.f_number;
@@ -358,6 +367,9 @@ int* int_slot(Params& p, const std::string& path) {
     if (path == "settings.strip_budget_bytes") return &p.settings.strip_budget_bytes;
     if (path == "film_render.overscan.camera_seed") return &p.film_render.overscan.camera_seed;
     if (path == "film_render.overscan.frame_seed") return &p.film_render.overscan.frame_seed;
+    if (path == "film_render.overscan.roll_offset") return &p.film_render.overscan.roll_offset;
+    if (path == "film_render.overscan.gate_seed") return &p.film_render.overscan.gate_seed;
+    if (path == "film_render.overscan.gate_sample_divisor") return &p.film_render.overscan.gate_sample_divisor;
     if (path == "film_render.overscan.frame_number") return &p.film_render.overscan.frame_number;
     return nullptr;
 }
@@ -472,6 +484,15 @@ bool validate_delta(const Json& delta, std::string& error, std::string& param) {
         if (kv.first == "scene_latitude_norm" && !is_known_scene_latitude_norm(v.as_string())) {
             error = "'scene_latitude_norm' = '" + v.as_string() +
                     "' is not a norm (power, y, max)";
+            param = kv.first;
+            return false;
+        }
+        // Saved integer seeds/offsets reject fractions explicitly: a 0.5 seed
+        // would silently truncate and reprint a different gate.
+        if ((kv.first == "overscan_gate_seed" || kv.first == "overscan_gate_sample_divisor" ||
+             kv.first == "overscan_roll_offset") &&
+            v.as_double() != std::floor(v.as_double())) {
+            error = kv.first + " must be an integer";
             param = kv.first;
             return false;
         }
