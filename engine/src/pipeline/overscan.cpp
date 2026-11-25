@@ -324,7 +324,7 @@ struct Group {
 // Seven segments, a b c d e f g, as the data back's LCD: glyph units, digit
 // height 1, baseline at 0 (y up), no slant (the op carries the shear).
 void seven_seg_polys(const std::string& text, double h, double s0, double t0, Op proto,
-                     std::vector<Op>& out) {
+                     std::vector<Op>& out, double field_gap = 0.45) {
     static const char* kSeg[10] = {"abcdef", "bc", "abged", "abgcd", "fgbc",
                                    "afgcd", "afgedc", "abc", "abcdefg", "abcdfg"};
     const double w = 0.52 * h, th = 0.14 * h;
@@ -343,7 +343,15 @@ void seven_seg_polys(const std::string& text, double h, double s0, double t0, Op
         out.push_back(op);
     };
     for (char ch : text) {
-        if (ch == ' ') { x += 0.45 * h; continue; }
+        if (ch == ' ') { x += field_gap * h; continue; }
+        if (ch == ':') {
+            // Two dots, as the MF-28's time colon. The old face had no colon
+            // glyph, so a DD HH : MM text printed a blank where the colon is.
+            rect(x + 0.10 * h, 0.28 * h, th, th);
+            rect(x + 0.10 * h, 0.62 * h, th, th);
+            x += 0.45 * h;
+            continue;
+        }
         if (ch == '\'') { rect(x, 0.72 * h, th, 0.28 * h); x += 0.35 * h; continue; }
         if (ch < '0' || ch > '9') { x += 0.45 * h; continue; }
         const char* segs = kSeg[ch - '0'];
@@ -363,14 +371,114 @@ void seven_seg_polys(const std::string& text, double h, double s0, double t0, Op
     }
 }
 
-double seven_seg_width(const std::string& text, double h) {
+double seven_seg_width(const std::string& text, double h, double field_gap = 0.45) {
     double x = 0.0;
     for (char ch : text) {
-        if (ch == ' ') x += 0.45 * h;
+        if (ch == ' ') x += field_gap * h;
+        else if (ch == ':') x += 0.45 * h;
         else if (ch == '\'') x += 0.35 * h;
         else x += 0.52 * h + 0.28 * h;
     }
     return std::max(0.0, x - 0.28 * h);
+}
+
+// DSEG7 faces travel with `resources/fonts` and are registered by
+// `spk_engine_create`. They are the camera-back LCDs FrameMatter uses;
+// `lcd` stays the built-in seven-segment face.
+const char* date_font(const std::string& style) {
+    if (style == "dseg") return "DSEG7ClassicMini-BoldItalic";
+    if (style == "dseg_mini_italic") return "DSEG7ClassicMini-Italic";
+    if (style == "dseg_mini_regular") return "DSEG7ClassicMini-Regular";
+    if (style == "dseg_classic_regular") return "DSEG7Classic-Regular";
+    return nullptr;
+}
+
+// Read glyph geometry from the registered DSEG7 font. The apostrophe is not
+// in the face, so it keeps the seven-segment mask; DSEG must never fall back
+// to a system font, or the date stops looking like the back it models.
+double dseg_face(const std::string& text, double h, double field_gap_h,
+                 const char* font_name, std::vector<Op>* out = nullptr) {
+    const size_t colon = text.find(':');
+    if (colon != std::string::npos) {
+        std::string before = text.substr(0, colon), after = text.substr(colon + 1);
+        const size_t end = before.find_last_not_of(' '), start = after.find_first_not_of(' ');
+        if (end != std::string::npos && start != std::string::npos) {
+            before.resize(end + 1); after.erase(0, start);
+            auto append = [&](const std::string& part, double x) {
+                const size_t first = out ? out->size() : 0;
+                const double width = dseg_face(part, h, field_gap_h, font_name, out);
+                if (out) for (size_t i = first; i < out->size(); ++i) {
+                    Op& op = (*out)[i];
+                    if (op.kind == Op::Poly) {
+                        for (size_t j = 0; j < op.pts.size(); j += 2) op.pts[j] += x;
+                    } else { op.s += x; }
+                }
+                return width;
+            };
+            const double left = append(before, 0), gap = field_gap_h * h;
+            // Split the clear spacing equally around the colon's visible ink.
+            const double middle = append(":", left + gap * 0.5);
+            const double right = append(after, left + gap + middle);
+            return left + gap + middle + right;
+        }
+    }
+    CFStringRef name = CFStringCreateWithCString(nullptr, font_name, kCFStringEncodingUTF8);
+    CTFontRef unit = CTFontCreateWithName(name, 1, nullptr);
+    const UniChar eight = '8';
+    CGGlyph g8;
+    CTFontGetGlyphsForCharacters(unit, &eight, &g8, 1);
+    const CGRect bounds = CTFontGetBoundingRectsForGlyphs(unit, kCTFontOrientationHorizontal, &g8, nullptr, 1);
+    const double size = h / bounds.size.height;
+    CFRelease(unit);
+    CTFontRef font = CTFontCreateWithName(name, size, nullptr);
+    CFRelease(name);
+    double x = 0, xmin = 1e30, xmax = -1e30;
+    const size_t first = out ? out->size() : 0;
+    const double baseline = bounds.origin.y * size;
+    auto digit = [](char ch) { return ch >= '0' && ch <= '9'; };
+    for (size_t index = 0; index < text.size(); ++index) {
+        const char ch = text[index];
+        // Only adjacent digits get tracking; numeric-field separators replace
+        // the font's space advance. The time colon is placed above.
+        if (digit(ch) && index > 0 && digit(text[index - 1])) x += 0.20 * h;
+        if (ch == ' ' && index > 0 && index + 1 < text.size() &&
+            digit(text[index - 1]) && digit(text[index + 1])) {
+            x += field_gap_h * h;
+            continue;
+        }
+        if (ch == '\'') {
+            if (out) seven_seg_polys("'", h, x, 0, Op{}, *out);
+            xmin = std::min(xmin, x); xmax = std::max(xmax, x + 0.14 * h);
+            x += 0.35 * h;
+            continue;
+        }
+        UniChar character = static_cast<unsigned char>(ch);
+        CGGlyph glyph;
+        CTFontGetGlyphsForCharacters(font, &character, &glyph, 1);
+        CGSize advance;
+        CTFontGetAdvancesForGlyphs(font, kCTFontOrientationHorizontal, &glyph, &advance, 1);
+        if (ch != ' ') {
+            const CGRect ink = CTFontGetBoundingRectsForGlyphs(font, kCTFontOrientationHorizontal, &glyph, nullptr, 1);
+            xmin = std::min(xmin, x + ink.origin.x);
+            xmax = std::max(xmax, x + ink.origin.x + ink.size.width);
+        }
+        if (out && ch != ' ') {
+            Op op;
+            op.font = font_name; op.text = std::string(1, ch);
+            op.size_mm = size; op.s = x; op.t = baseline;
+            out->push_back(op);
+        }
+        x += advance.width;
+    }
+    CFRelease(font);
+    if (xmax < xmin) return 0;
+    if (out) for (size_t i = first; i < out->size(); ++i) {
+        Op& op = (*out)[i];
+        if (op.kind == Op::Poly) {
+            for (size_t j = 0; j < op.pts.size(); j += 2) op.pts[j] -= xmin;
+        } else { op.s -= xmin; }
+    }
+    return xmax - xmin;
 }
 
 // A light's per-layer exposure weights through this film: sum(L * T * S_c) /
@@ -1208,19 +1316,43 @@ const uint8_t* glyph5x7(char ch) {
 // baseline at glyph (0, 0), y up; each lit cell becomes a dot (`round`) or a
 // square, handed to `emit(x, y, pitch)` at its centre.
 template <class Emit>
-double dot_matrix(const std::string& text, double h, Emit emit) {
+double dot_matrix(const std::string& text, double h, Emit emit, double field_gap_h = -1) {
     const double pitch = h / 7.0;
     double x = 0.0;
-    for (char ch : text) {
-        if (ch == ' ') { x += 4.0 * pitch; continue; }
+    for (size_t i = 0; i < text.size(); ++i) {
+        const char ch = text[i];
+        if (ch == ' ') {
+            const bool beside_colon = (i > 0 && text[i - 1] == ':') ||
+                                      (i + 1 < text.size() && text[i + 1] == ':');
+            /* The dot face's legacy word space is four pitches. Keep 0.45H
+             * meaning that exact spacing, then grow linearly: 1.20H -> 7
+             * pitches (FrameMatter's own default is ~7.4). A plain
+             * `field_gap_h * h - pitch` would shrink an old dot-matrix date
+             * the first time this key was sent. */
+            const double gap_pitch = field_gap_h < 0
+                ? 4.0
+                : std::max(0.0, 4.0 + (field_gap_h - 0.45) * 4.0);
+            x += gap_pitch * pitch * (beside_colon ? 0.5 : 1.0);
+            continue;
+        }
         const uint8_t* g = glyph5x7(ch);
         if (!g) { x += 4.0 * pitch; continue; }
         for (int row = 0; row < 7; ++row)
             for (int col = 0; col < 5; ++col)
-                if (g[row] & (0x10 >> col)) emit(x + (col + 0.5) * pitch, (6 - row + 0.5) * pitch, pitch);
+                if (g[row] & (0x10 >> col))
+                    emit(x + (col + 0.5 + (field_gap_h >= 0 && ch == ':' ? 0.5 : 0)) * pitch,
+                         (6 - row + 0.5) * pitch, pitch);
         x += 6.0 * pitch;
     }
     return std::max(0.0, x - pitch);
+}
+
+// Day-time face used by the MF-16 underline: "DD HH MM" (8 characters).
+bool is_day_time(const std::string& text) {
+    if (text.size() != 8 || text[2] != ' ' || text[5] != ' ') return false;
+    for (size_t i : {0, 1, 3, 4, 6, 7})
+        if (text[i] < '0' || text[i] > '9') return false;
+    return true;
 }
 
 // --- 孔间数据 / the Pentax MZ-S data line (SpektraLab 2.4.0) -------------
@@ -2315,14 +2447,36 @@ void imprint_groups(const OverscanLayout& L, const Params& params, double frame_
     for (int c = 0; c < 3; ++c) g.exposure[c] = L.date_rgb[c] * e;
     g.blur_mm = 0.015;
     const double k = std::clamp(d.size, 0.4, 3.0);
+    const double field_gap_h = std::clamp(d.field_gap, 0.20, 3.00);
     // A face's glyphs, laid out in glyph space (x right, y up from the
     // baseline) and mapped to film mm by `place(x, y) -> (s, t)`.
-    auto draw = [&](const std::string& text, const std::string& style, double h, auto place) {
+    auto draw_face = [&](const std::string& text, const std::string& style, double h, auto place) {
+        if (const char* font_name = date_font(style)) {
+            std::vector<Op> glyphs;
+            dseg_face(text, h, field_gap_h, font_name, &glyphs);
+            for (Op& op : glyphs) {
+                if (op.kind == Op::Poly) {
+                    for (size_t i = 0; i + 1 < op.pts.size(); i += 2) {
+                        double s, t;
+                        place(op.pts[i], -op.pts[i + 1], s, t);
+                        op.pts[i] = s; op.pts[i + 1] = t;
+                    }
+                } else {
+                    double s, t, sx, tx;
+                    place(op.s, -op.t, s, t);
+                    place(op.s + 1, -op.t, sx, tx);
+                    op.s = s; op.t = t;
+                    op.rot_deg = std::atan2(tx - t, sx - s) * 180.0 / M_PI;
+                }
+                g.ops.push_back(op);
+            }
+            return;
+        }
         if (style == "lcd") {
             Op proto;
             proto.skew = std::tan(8.0 * M_PI / 180.0);
             std::vector<Op> segs;
-            seven_seg_polys(text, h, 0.0, 0.0, proto, segs);
+            seven_seg_polys(text, h, 0.0, 0.0, proto, segs, field_gap_h);
             for (Op& op : segs) {
                 // seven_seg_polys writes (s0 + gx, t0 - gy); undo to glyph space, then place
                 for (size_t i = 0; i + 1 < op.pts.size(); i += 2) {
@@ -2356,11 +2510,48 @@ void imprint_groups(const OverscanLayout& L, const Params& params, double frame_
                 }
                 g.ops.push_back(q);
             }
-        });
+        }, dots ? field_gap_h : -1.0);
+    };
+    auto face_width = [&](const std::string& text, const std::string& style, double h) {
+        if (const char* font_name = date_font(style))
+            return dseg_face(text, h, field_gap_h, font_name);
+        if (style == "lcd") return seven_seg_width(text, h, field_gap_h);
+        return dot_matrix(text, h, [](double, double, double) {}, style == "dots" ? field_gap_h : -1.0);
+    };
+    auto underlined = [&](const std::string& text, const std::string& style) {
+        return d.time_underline && style != "data" && is_day_time(text);
     };
     auto text_width = [&](const std::string& text, const std::string& style, double h) {
-        if (style == "lcd") return seven_seg_width(text, h);
-        return dot_matrix(text, h, [](double, double, double) {});
+        if (!underlined(text, style)) return face_width(text, style, h);
+        double width = 2.0 * field_gap_h * h;
+        for (size_t i = 0; i < 3; ++i) width += face_width(text.substr(3 * i, 2), style, h);
+        return width;
+    };
+    auto draw = [&](const std::string& text, const std::string& style, double h, auto place) {
+        if (!underlined(text, style)) { draw_face(text, style, h, place); return; }
+        double offset = 0.0;
+        for (size_t i = 0; i < 3; ++i) {
+            const std::string field = text.substr(3 * i, 2);
+            const double width = face_width(field, style, h);
+            draw_face(field, style, h, [&](double x, double y, double& ss, double& tt) {
+                place(offset + x, y, ss, tt);
+            });
+            if (i > 0) {
+                // MF-16's short bar under each hour/minute field.
+                Op bar; bar.kind = Op::Poly;
+                const double center = offset + 0.5 * width;
+                const double xs[4] = {center - 0.225 * h, center + 0.225 * h,
+                                      center + 0.225 * h, center - 0.225 * h};
+                const double ys[4] = {-0.12 * h, -0.12 * h, -0.22 * h, -0.22 * h};
+                for (size_t j = 0; j < 4; ++j) {
+                    double ss, tt;
+                    place(xs[j], ys[j], ss, tt);
+                    bar.pts.push_back(ss); bar.pts.push_back(tt);
+                }
+                g.ops.push_back(bar);
+            }
+            offset += width + field_gap_h * h;
+        }
     };
 
     const double gw = L.valid ? L.gate_along : frame_w_mm, gh = L.valid ? L.gate_across : frame_h_mm;
@@ -2454,8 +2645,22 @@ void imprint_groups(const OverscanLayout& L, const Params& params, double frame_
         // middle would otherwise carry the text off its edge. Text wider than
         // the frame starts at its left and is clipped by the gate.
         const double over = (d.style == "lcd" ? h * std::tan(8.0 * M_PI / 180.0) : 0.0) + 0.1;   // the slant, and the blur
-        const double s0 = std::clamp(right ? fs + fw - d.inset_x - w : fs + d.inset_x, fs + 0.1, std::max(fs + 0.1, fs + fw - w - over));
-        const double base = std::clamp(bottom ? ft + fh - d.inset_y : ft + d.inset_y + h, std::min(ft + h + 0.1, ft + fh - 0.1), ft + fh - 0.1);
+        const double descent = underlined(date_text, d.style) ? 0.22 * h : 0.0;
+        double s0 = std::clamp(right ? fs + fw - d.inset_x - w : fs + d.inset_x,
+                               fs + 0.1, std::max(fs + 0.1, fs + fw - w - over));
+        double base = std::clamp(bottom ? ft + fh - d.inset_y - descent : ft + d.inset_y + h,
+                                 std::min(ft + h + 0.1, ft + fh - 0.1 - descent),
+                                 ft + fh - 0.1 - descent);
+        if (d.margin >= 0.0) {
+            // FrameMatter's 135 in-picture diagonal: 0 stays in the corner,
+            // 100 moves the block to the frame's centre along the diagonal.
+            const double q = std::clamp(d.margin, 0.0, 100.0) / 100.0;
+            const double start_s = right ? std::max(0.1, fw - w - 0.1) : 0.1;
+            const double start_t = bottom ? fh - 0.1 - descent
+                                          : std::min(h + 0.1, fh - 0.1 - descent);
+            s0 = fs + start_s + q * ((fw - w) * 0.5 - start_s);
+            base = ft + start_t + q * ((fh + h - descent) * 0.5 - start_t);
+        }
         draw(date_text, d.style, h, [&](double x, double y, double& ss, double& tt) {
             const double sf = s0 + x, tf = base - y;
             if (!turned) { ss = sf; tt = tf; }
@@ -2549,9 +2754,40 @@ std::string Pipeline::overscan_geometry_json() const {
 bool Pipeline::node_overscan(const Image& in, Image& out, std::string& error) {
     const DateImprintParams& di = params_.film_render.date_imprint;
     if (di.active) {
-        if (di.style != "lcd" && di.style != "dots" && di.style != "data") {
-            error = "date_imprint: unknown style '" + di.style + "' (lcd, dots, data)";
+        const char* font_name = date_font(di.style);
+        if (di.style != "lcd" && !font_name && di.style != "dots" && di.style != "data") {
+            error = "date_imprint: unknown style '" + di.style +
+                    "' (lcd, dseg, dseg_mini_italic, dseg_mini_regular, dseg_classic_regular, dots, data)";
             return false;
+        }
+        if (font_name) {
+            CFStringRef expected = CFStringCreateWithCString(nullptr, font_name, kCFStringEncodingUTF8);
+            CTFontRef font = CTFontCreateWithName(expected, 1, nullptr);
+            CFStringRef name = font ? CTFontCopyPostScriptName(font) : nullptr;
+            const bool found = name && CFEqual(name, expected);
+            if (name) CFRelease(name);
+            if (font) CFRelease(font);
+            CFRelease(expected);
+            if (!found) {
+                error = std::string("Date imprint requires bundled ") + font_name + ".ttf";
+                return false;
+            }
+            for (const std::string* text : {&di.text, &di.text_b}) {
+                for (char ch : *text) {
+                    if (!(ch >= '0' && ch <= '9') && ch != ' ' && ch != ':' && ch != '\'') {
+                        error = "DSEG date imprint supports digits, spaces, apostrophes and colons";
+                        return false;
+                    }
+                }
+            }
+        }
+        if (di.time_underline && di.style != "data") {
+            for (const std::string* text : {&di.text, &di.text_b}) {
+                if (!text->empty() && !is_day_time(*text)) {
+                    error = "date_imprint_time_underline requires DD HH MM text";
+                    return false;
+                }
+            }
         }
         if (di.corner != "br" && di.corner != "bl" && di.corner != "tr" && di.corner != "tl") {
             error = "date_imprint: unknown corner '" + di.corner + "' (br, bl, tr, tl)";

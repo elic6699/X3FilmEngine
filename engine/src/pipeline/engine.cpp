@@ -49,6 +49,8 @@
 #include "setup_cache.hpp"
 #ifndef __APPLE__
 #include "windows_unported.hpp"
+#else
+#include <CoreText/CoreText.h>
 #endif
 
 using namespace spk;
@@ -586,6 +588,24 @@ spk_engine* spk_engine_create(const char* resources_dir, void* device) {
     }
 
     if (!engine->print_luts.init(engine->resources_dir, error)) { g_error = error; return nullptr; }
+
+#ifdef __APPLE__
+    // DSEG7 date-back faces. They are not system fonts: register the four
+    // files that travel with `resources/fonts/` for this process. A second
+    // engine (or a reloaded resource set) may register the same face, which
+    // CoreText reports as an error and we deliberately ignore.
+    for (const char* file : {"DSEG7ClassicMini-BoldItalic.ttf", "DSEG7ClassicMini-Italic.ttf",
+                             "DSEG7ClassicMini-Regular.ttf", "DSEG7Classic-Regular.ttf"}) {
+        const std::string font_path = engine->resources_dir + "/fonts/" + file;
+        CFURLRef font_url = CFURLCreateFromFileSystemRepresentation(
+            nullptr, reinterpret_cast<const UInt8*>(font_path.data()), font_path.size(), false);
+        if (!font_url) continue;
+        CFErrorRef font_error = nullptr;
+        CTFontManagerRegisterFontsForURL(font_url, kCTFontManagerScopeProcess, &font_error);
+        if (font_error) CFRelease(font_error);
+        CFRelease(font_url);
+    }
+#endif
 
 #ifndef __APPLE__
     if (device) { g_error = "Windows device-buffer input is not implemented yet; pass null"; return nullptr; }

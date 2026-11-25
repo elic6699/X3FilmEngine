@@ -133,6 +133,8 @@ const SchemaField kFields[] = {
     // only way to turn off -- and it is a mix weight, so above 1 it sharpens.
     {"halation_scatter_amount",  "film_render.halation.scatter_amount",   F, SHOOT, true, 0.0, 1.0, false},
     {"grain_amount",             "film_render.grain.amount",              F, SHOOT, true, 0.0, 2.0, false},
+    {"grain_particle_area_um2",  "film_render.grain.particle_area_um2",   F, SHOOT, true, 0.01, 2.0, false},
+    {"grain_blur",               "film_render.grain.blur",                F, SHOOT, true, 0.0, 2.0, false},
     // RFC-034: the range is the *veil's* range, not halation's. The paper's own
     // glare is 0.03 percent of the illuminant before the field's own /100 --
     // the reference's calibration sweep never asks for more than 0.4 percent --
@@ -201,6 +203,12 @@ const SchemaField kFields[] = {
     // `date_imprint_data_text`.
     {"date_imprint_data_placement", "film_render.date_imprint.data_placement", S, SHOOT, false, 0, 0, false},
     {"date_imprint_data_leader",    "film_render.date_imprint.data_leader",    S, SHOOT, false, 0, 0, false},
+    // FrameMatter parity (RFC-031 extension): field spacing, the 135 in-picture
+    // diagonal margin, and the MF-16 style underline under the hour/minute
+    // fields. Native-only, SHOOT, after `date_imprint_data_leader`.
+    {"date_imprint_field_gap",      "film_render.date_imprint.field_gap",      F, SHOOT, true, 0.20, 3.00, false},
+    {"date_imprint_margin",         "film_render.date_imprint.margin",         F, SHOOT, true, -1.0, 100.0, false},
+    {"date_imprint_time_underline", "film_render.date_imprint.time_underline", B, SHOOT, false, 0, 0, false},
     // A pair's second frame's Scene Placement (RFC-023 on a pair). Native-only,
     // SHOOT, after `date_imprint_text_b`.
     {"scene_latitude_split",            "camera.scene_latitude.split",            F, SHOOT, true, 0.0, 1.0, false},
@@ -291,6 +299,8 @@ double* float_slot(Params& p, const std::string& path) {
     if (path == "camera.scene_latitude.b_shadow_room") return &p.camera.scene_latitude.b_shadow_room;
     if (path == "film_render.halation.scatter_amount") return &p.film_render.halation.scatter_amount;
     if (path == "film_render.grain.amount") return &p.film_render.grain.amount;
+    if (path == "film_render.grain.particle_area_um2") return &p.film_render.grain.particle_area_um2;
+    if (path == "film_render.grain.blur") return &p.film_render.grain.blur;
     if (path == "film_render.overscan.gate_depth") return &p.film_render.overscan.gate_depth;
     if (path == "film_render.overscan.fog") return &p.film_render.overscan.fog;
     if (path == "film_render.overscan.leaks") return &p.film_render.overscan.leaks;
@@ -299,6 +309,8 @@ double* float_slot(Params& p, const std::string& path) {
     if (path == "film_render.date_imprint.size") return &p.film_render.date_imprint.size;
     if (path == "film_render.date_imprint.inset_x") return &p.film_render.date_imprint.inset_x;
     if (path == "film_render.date_imprint.inset_y") return &p.film_render.date_imprint.inset_y;
+    if (path == "film_render.date_imprint.field_gap") return &p.film_render.date_imprint.field_gap;
+    if (path == "film_render.date_imprint.margin") return &p.film_render.date_imprint.margin;
     if (path == "print_render.glare.amount") return &p.print_render.glare.amount;
     return nullptr;
 }
@@ -330,6 +342,7 @@ bool* bool_slot(Params& p, const std::string& path) {
     if (path == "film_render.overscan.active") return &p.film_render.overscan.active;
     if (path == "film_render.overscan.pair") return &p.film_render.overscan.pair;
     if (path == "film_render.date_imprint.active") return &p.film_render.date_imprint.active;
+    if (path == "film_render.date_imprint.time_underline") return &p.film_render.date_imprint.time_underline;
     return nullptr;
 }
 

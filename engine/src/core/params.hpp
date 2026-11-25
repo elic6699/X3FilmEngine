@@ -240,6 +240,15 @@ struct DateImprintParams {
     // data in a 5x7 face between frames (135) or in the margin (645).
     std::string style = "lcd";       // lcd | dots | data
     double size = 1.0;               // scale on the style's own character height
+    // FrameMatter parity (RFC-031 extension): the gap between numeric fields,
+    // in units of the digit height. 0.45 is the legacy spacing; FrameMatter's
+    // control defaults to 1.20 and old frames keep 0.45 until moved.
+    double field_gap = 0.45;
+    // 135 in-picture date's diagonal margin, percent from the corner to the
+    // frame's centre. Negative = the legacy corner position (no diagonal).
+    double margin = -1.0;
+    // Day-time faces (DD HH MM) draw a short bar under each hour/minute field.
+    bool time_underline = false;
     std::string corner = "br";       // frame placement: br | bl | tr | tl, in the film's frame (the camera held level)
     double inset_x = 3.0;            // mm from the gate's side to the text (frame placement)
     double inset_y = 2.4;            // mm from the gate's top/bottom to the text (frame placement)
