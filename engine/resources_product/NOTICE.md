@@ -1,12 +1,8 @@
 # `engine/resources_product/` — the product's own data
 
 These files are SpektraLab's, not spektrafilm's. `engine/resources/` is spektrafilm's baked output
-(28 profiles, CC BY-SA 4.0, unmodified) and stays that way. The profiles in this directory are
-product-authored, with one recorded exception: `profiles/kodak_ektachrome_100vs.json` is a
-CC BY-SA 4.0 derivative of the spektrafilm Ektachrome E100 profile, because its Hanatos
-spectral-adaptation parameters and inferred layered-transport construction are inherited from
-that profile. The exception is described below;
-keeping the two directories apart still keeps the provenance of every other file true.
+(28 profiles, CC BY-SA 4.0, unmodified) and stays that way; nothing here is copied or derived from
+an array in it. Keeping the two directories apart is what keeps that statement true.
 
 | File | What it is | Built from |
 |---|---|---|
@@ -16,25 +12,11 @@ keeping the two directories apart still keeps the provenance of every other file
 | `profiles/ilford_hp5_plus_400.json` | Ilford HP5 Plus 400, ILFOTEC HC 1+31 for 6½ min (the one curve the sheet plots; contrast index 0.60). Same construction. The sheet's exposure axis is relative: the film is taken to have exactly its rated speed. | HARMAN technology Ltd, "HP5 PLUS Technical Information" (Nov 2018): raster charts, traced at 600 dpi. The "wedge spectrogram to tungsten light (2850K)" is taken as drawn, the reading that reproduces the daylight filter factors Ilford publishes for HP5 Plus (its motion-picture fact sheet). |
 | `profiles/ilford_multigrade_iv_rc.json` | Ilford Multigrade IV RC, a variable-contrast silver paper: three emulsions, one per channel. A feasibility fit. | HARMAN technology Ltd, "MULTIGRADE RC PAPERS Technical Information" (June 2019): curve family traced from raster charts, ISO R / P tables. |
 | `profiles/cinestill_800t.json` | CineStill 800T: Kodak Vision3 500T with its rem-jet removed. An **alias** (`"derived_from": "kodak_vision3_500t"`): no data of its own, only `info` keys (name, `use: still`, `antihalation: no`) laid over the base's at load time. | Nothing copied: the engine reads `engine/resources/profiles/kodak_vision3_500t.json` unmodified. The halation it selects is the engine's own back-reflection model (`halation_psf.hpp`). |
-| `profiles/kodak_ektachrome_100vs.json` | Kodak Ektachrome E100VS, ISO 100 daylight E-6 transparency, RMS 11. A colour positive profile: characteristic curves, spectral sensitivity and C/M/Y dye densities from E-163; the midscale neutral plate follows the E100 scale; interlayer/coupler and halation parameters are inferred from the E-6 family. | Kodak publication E-163 (September 2005), curves digitised from the PDF's vector paths. **CC BY-SA 4.0 derivative** of `engine/resources/profiles/kodak_ektachrome_100.json`: the Hanatos spectral-adaptation window/surface parameters and the inferred layered-transport construction are inherited from that profile. Attribute spektrafilm by Andrea Volpato, CC BY-SA 4.0, and note the modification. |
 | `paper_grades.json` | Multigrade filter 00–5 → `m_filter_neutral`, `y_filter_neutral`, `print_exposure`. The pack is the paper's; it was fitted on Tri-X and prints the other three films' mid-grey at the same density (`bw_checks.py`). | Fitted and then measured on engine renders. |
 | `neutral_print_filters.json` | The filter-2 pack for (Multigrade IV RC, TH-KG3) and each of the four films, in the shape of `engine/resources/neutral_print_filters.json`. | The same fit. |
 
 What is taken from the sheets and what is assumed is tagged inside each profile's `metadata` and
 written up in `research/black-and-white-tri-x.md` and `research/black-and-white-three-more-films.md`.
-
-`kodak_ektachrome_100vs.json` is the one profile here that is also a derivative of spektrafilm's
-work: its Hanatos spectral-adaptation parameters and inferred layered-transport construction are
-inherited from `engine/resources/profiles/kodak_ektachrome_100.json`. It remains CC BY-SA 4.0 and carries the
-spektrafilm attribution and modification note in its own `metadata` block. Its measured curves,
-sensitivities and dye densities were digitised directly from Kodak E-163; its base density is a
-neutral 0.17 estimate; its interlayer/coupler and halation fields are E-6-family estimates, not
-published E100VS measurements. The public SMPTE paper by D. L. Long (2001) names E100VS as one of
-the films using the color-amplifying layer technology, but it does not publish the interlayer
-coefficients. This SpektraLab profile therefore does not apply an unpublished IIE matrix; it stays
-datasheet-faithful. The Fotufilm stock models the color-amplifying layer as an estimated donor layer
-(see its licensing). The other profiles in this directory are product-authored and do not derive
-from an upstream profile array.
 "Kodak", "Tri-X", "T-Max", "Fujifilm", "Neopan", "Acros", "Ilford", "HP5" and "Multigrade" are
 their owners' trademarks; the names say which published data a profile was built from.
 
