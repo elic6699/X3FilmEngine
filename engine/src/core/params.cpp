@@ -638,19 +638,6 @@ void apply_film_specifics(Params& p) {
         set2(dc.gamma_interlayer_r_to_gb, 0.156, 0.078);
         set2(dc.gamma_interlayer_g_to_rb, 0.104, 0.078);
         set2(dc.gamma_interlayer_b_to_rg, 0.078, 0.078);
-    } else if (p.film.info.stock == "kodak_ektachrome_100vs") {
-        // E100VS's "Color Amplifying Technology" is a top color-amplifying
-        // layer that raises saturation through interlayer interimage effects
-        // (Kodak, SMPTE J. 110(4), 2001, which names E100VS as one of the
-        // three films using the technology). The datasheet does not publish
-        // the coefficients. This is 1.5x the positive-film default inhibition,
-        // calibrated on the E100VS/E100 test renders: it is an estimate, not a
-        // measured E100VS IIE matrix. Twice the default over-saturates and
-        // darkens skin tones in the app path; 1.5x keeps the neutral scale.
-        set3(dc.gamma_samelayer_rgb, 0.18, 0.12, 0.09);
-        set2(dc.gamma_interlayer_r_to_gb, 0.18, 0.09);
-        set2(dc.gamma_interlayer_g_to_rb, 0.12, 0.09);
-        set2(dc.gamma_interlayer_b_to_rg, 0.09, 0.09);
     }
 }
 
