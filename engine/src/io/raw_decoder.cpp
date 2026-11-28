@@ -680,8 +680,37 @@ bool decode_raw_float_opposed(const std::filesystem::path& source,
             }
         }
 
-        // 3. Unbounded Float32 Bayer normalization + WB + clip detection
+        // 3. Detect actual sensor saturation ceiling per CFA channel (Sony/Canon/Nikon
+        //    often saturate 5-10% below color.maximum before dcraw_process() runs),
+        //    then normalize to unbounded Float32 Bayer + WB + soft clip mask.
         const size_t npix = static_cast<size_t>(w) * static_cast<size_t>(h);
+        uint16_t obs_max[4] = {0, 0, 0, 0};
+        for (int y = 0; y < h; ++y) {
+            const uint16_t* src_row = raw_img + static_cast<size_t>(y + top_m) * static_cast<size_t>(raw_w) + left_m;
+            const int py = y & 1;
+            for (int x = 0; x < w; ++x) {
+                const int c4 = pat4[py][x & 1];
+                const uint16_t v = src_row[x];
+                if (v > obs_max[c4]) obs_max[c4] = v;
+            }
+        }
+        size_t at_max_cnt[4] = {0, 0, 0, 0};
+        for (int y = 0; y < h; ++y) {
+            const uint16_t* src_row = raw_img + static_cast<size_t>(y + top_m) * static_cast<size_t>(raw_w) + left_m;
+            const int py = y & 1;
+            for (int x = 0; x < w; ++x) {
+                const int c4 = pat4[py][x & 1];
+                if (obs_max[c4] > 4 && src_row[x] >= obs_max[c4] - 4) ++at_max_cnt[c4];
+            }
+        }
+        for (int c = 0; c < 4; ++c) {
+            const float om = static_cast<float>(obs_max[c]);
+            if (at_max_cnt[c] >= 16 && om >= 0.78f * chan_white[c] && om < chan_white[c] &&
+                om > chan_black[c] + 16.0f) {
+                chan_white[c] = om;
+            }
+        }
+
         std::vector<float> bayer(npix);
         std::vector<uint8_t> clipped(npix, 0);
         size_t clipped_count = 0;
@@ -702,107 +731,15 @@ bool decode_raw_float_opposed(const std::filesystem::path& source,
                 const float denom = std::max(chan_white[c4] - blk, 1.0f);
                 const float norm = (static_cast<float>(src_row[x]) - blk) / denom;
                 bayer[row_off + static_cast<size_t>(x)] = norm * wb_norm[c3];
-                if (norm >= 0.985f) {
+                // Mark soft clip margin (>= 0.88) so demosaic avoids negative-tap ringing near sun edges
+                if (norm >= 0.88f) {
                     clipped[row_off + static_cast<size_t>(x)] = 1;
                     ++clipped_count;
                 }
             }
         }
 
-        // 4. Inpaint Opposed highlight reconstruction (only if any pixels clipped)
-        if (clipped_count > 0) {
-            double chrom_sum[3] = {0.0, 0.0, 0.0};
-            size_t chrom_cnt[3] = {0, 0, 0};
-
-            // Estimate global smooth chrominance offset per channel
-            for (int y = 1; y < h - 1; ++y) {
-                const int py = y & 1;
-                for (int x = 1; x < w - 1; ++x) {
-                    const size_t idx = static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x);
-                    if (clipped[idx]) continue;
-                    const int c3 = pat3[py][x & 1];
-                    const float val = bayer[idx];
-                    if (val <= 0.05f) continue;
-
-                    float other_sum = 0.0f;
-                    float other_min = 1e30f;
-                    float other_max = -1e30f;
-                    int other_n = 0;
-                    bool any_clip = false;
-                    for (int dy = -1; dy <= 1; ++dy) {
-                        const int ny = y + dy;
-                        const size_t nrow = static_cast<size_t>(ny) * static_cast<size_t>(w);
-                        for (int dx = -1; dx <= 1; ++dx) {
-                            const int nx = x + dx;
-                            const size_t nidx = nrow + static_cast<size_t>(nx);
-                            if (clipped[nidx]) { any_clip = true; break; }
-                            const int nc3 = pat3[ny & 1][nx & 1];
-                            if ((c3 != 1 && nc3 == 1) || (c3 == 1 && nc3 != 1)) {
-                                const float nv = bayer[nidx];
-                                other_sum += nv;
-                                other_min = std::min(other_min, nv);
-                                other_max = std::max(other_max, nv);
-                                ++other_n;
-                            }
-                        }
-                        if (any_clip) break;
-                    }
-                    if (any_clip || other_n == 0) continue;
-                    if ((other_max - other_min) > 0.25f * wb_norm[c3]) continue;
-                    const float ref = other_sum / static_cast<float>(other_n);
-                    chrom_sum[c3] += static_cast<double>(val - ref);
-                    ++chrom_cnt[c3];
-                }
-            }
-
-            float chrom[3] = {0.0f, 0.0f, 0.0f};
-            for (int c = 0; c < 3; ++c) {
-                if (chrom_cnt[c] > 0) {
-                    chrom[c] = static_cast<float>(chrom_sum[c] / static_cast<double>(chrom_cnt[c]));
-                }
-            }
-
-            // Reconstruct clipped pixels from unclipped opposite channels + chrominance
-            std::vector<float> bayer_recon = bayer;
-            for (int y = 1; y < h - 1; ++y) {
-                const int py = y & 1;
-                for (int x = 1; x < w - 1; ++x) {
-                    const size_t idx = static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x);
-                    if (!clipped[idx]) continue;
-                    const int c3 = pat3[py][x & 1];
-                    float unclip_sum = 0.0f;
-                    int unclip_n = 0;
-                    float all_sum = 0.0f;
-                    int all_n = 0;
-                    for (int dy = -1; dy <= 1; ++dy) {
-                        const int ny = y + dy;
-                        const size_t nrow = static_cast<size_t>(ny) * static_cast<size_t>(w);
-                        for (int dx = -1; dx <= 1; ++dx) {
-                            const int nx = x + dx;
-                            const int nc3 = pat3[ny & 1][nx & 1];
-                            if ((c3 != 1 && nc3 == 1) || (c3 == 1 && nc3 != 1)) {
-                                const size_t nidx = nrow + static_cast<size_t>(nx);
-                                const float nv = bayer[nidx];
-                                all_sum += nv;
-                                ++all_n;
-                                if (!clipped[nidx]) {
-                                    unclip_sum += nv;
-                                    ++unclip_n;
-                                }
-                            }
-                        }
-                    }
-                    const float ref = (unclip_n > 0)
-                                          ? (unclip_sum / static_cast<float>(unclip_n))
-                                          : (all_n > 0 ? all_sum / static_cast<float>(all_n) : bayer[idx]);
-                    const float recon = ref + chrom[c3];
-                    if (recon > bayer_recon[idx]) bayer_recon[idx] = recon;
-                }
-            }
-            bayer.swap(bayer_recon);
-        }
-
-        // 5. Camera -> Linear ProPhoto 3x3 matrix (exact inverse of sRGB/ProPhoto D50)
+        // 4. Camera -> Linear ProPhoto 3x3 matrix (exact inverse of sRGB/ProPhoto D50)
         static constexpr Mat3 kSRGBToXYZD50 = {
             0.4360747, 0.3850649, 0.1430804,
             0.2225045, 0.7168786, 0.0606169,
@@ -828,25 +765,49 @@ bool decode_raw_float_opposed(const std::filesystem::path& source,
         float M[9];
         for (int i = 0; i < 9; ++i) M[i] = static_cast<float>(cam_to_prophoto[i]);
 
-        // 6. Unbounded Float32 Malvar-He-Cutler 5x5 Demosaic + Matrix + EXIF Flip
-        const int flip = sizes.flip;
-        const int out_w = (flip & 4) ? h : w;
-        const int out_h = (flip & 4) ? w : h;
-        std::vector<float> rgb(npix * 3);
+        // 5. Unbounded Float32 Demosaic (Malvar 5x5 on unclipped, positive-tap Bilinear near
+        //    clipped edges to eliminate ringing) + Anti-Magenta Highlight Reconstruction &
+        //    Smooth Neutral Convergence (no negative chrom injection, handles 1px specular
+        //    glints where bilinear G is pulled down by dark neighbors) + Matrix + EXIF Flip.
+        const float L[3] = {0.985f * wb_norm[0], 0.985f * wb_norm[1], 0.985f * wb_norm[2]};
+        const float min_L = std::min({L[0], L[1], L[2]});
 
         auto sample = [&](int y, int x) -> float {
             const int cy = std::clamp(y, 0, h - 1);
             const int cx = std::clamp(x, 0, w - 1);
             return bayer[static_cast<size_t>(cy) * static_cast<size_t>(w) + static_cast<size_t>(cx)];
         };
+        auto smoothstep01 = [](float e0, float e1, float x) -> float {
+            const float t = std::clamp((x - e0) / std::max(e1 - e0, 1e-6f), 0.0f, 1.0f);
+            return t * t * (3.0f - 2.0f * t);
+        };
+
+        const int flip = sizes.flip;
+        const int out_w = (flip & 4) ? h : w;
+        const int out_h = (flip & 4) ? w : h;
+        std::vector<float> rgb(npix * 3);
 
         const unsigned hw_threads = std::max(1u, std::min(8u, std::thread::hardware_concurrency()));
         auto worker = [&](int y0, int y1) {
             for (int y = y0; y < y1; ++y) {
                 const int py = y & 1;
+                const int ym1 = std::max(0, y - 1);
+                const int yp1 = std::min(h - 1, y + 1);
+                const uint8_t* cm1 = clipped.data() + static_cast<size_t>(ym1) * static_cast<size_t>(w);
+                const uint8_t* c0  = clipped.data() + static_cast<size_t>(y)   * static_cast<size_t>(w);
+                const uint8_t* cp1 = clipped.data() + static_cast<size_t>(yp1) * static_cast<size_t>(w);
+
                 for (int x = 0; x < w; ++x) {
                     const int px = x & 1;
                     const int c3 = pat3[py][px];
+                    const int xm1 = std::max(0, x - 1);
+                    const int xp1 = std::min(w - 1, x + 1);
+
+                    const bool near_clip = (clipped_count > 0) &&
+                        (cm1[xm1] | cm1[x] | cm1[xp1] |
+                         c0[xm1]  | c0[x]  | c0[xp1]  |
+                         cp1[xm1] | cp1[x] | cp1[xp1]) != 0;
+
                     const float C  = sample(y, x);
                     const float N  = sample(y - 1, x);
                     const float S  = sample(y + 1, x);
@@ -856,34 +817,76 @@ bool decode_raw_float_opposed(const std::filesystem::path& source,
                     const float NE = sample(y - 1, x + 1);
                     const float SW = sample(y + 1, x - 1);
                     const float SE = sample(y + 1, x + 1);
-                    const float N2 = sample(y - 2, x);
-                    const float S2 = sample(y + 2, x);
-                    const float W2 = sample(y, x - 2);
-                    const float E2 = sample(y, x + 2);
 
-                    float R, G, B;
-                    if (c3 == 0) {  // Red site
-                        R = C;
-                        G = (4.0f * C + 2.0f * (N + S + E + W) - (N2 + S2 + E2 + W2)) * 0.125f;
-                        B = (6.0f * C + 2.0f * (NW + NE + SW + SE) - 1.5f * (N2 + S2 + E2 + W2)) * 0.125f;
-                    } else if (c3 == 2) {  // Blue site
-                        B = C;
-                        G = (4.0f * C + 2.0f * (N + S + E + W) - (N2 + S2 + E2 + W2)) * 0.125f;
-                        R = (6.0f * C + 2.0f * (NW + NE + SW + SE) - 1.5f * (N2 + S2 + E2 + W2)) * 0.125f;
-                    } else {  // Green site
-                        G = C;
-                        const float H = (5.0f * C + 4.0f * (W + E) - (NW + NE + SW + SE + W2 + E2) +
-                                         0.5f * (N2 + S2)) * 0.125f;
-                        const float V = (5.0f * C + 4.0f * (N + S) - (NW + NE + SW + SE + N2 + S2) +
-                                         0.5f * (W2 + E2)) * 0.125f;
-                        if (pat3[py][px ^ 1] == 0) {
-                            R = H;
-                            B = V;
+                    float ch[3];
+                    if (near_clip) {
+                        // Positive-tap bilinear demosaic near clipped pixels: zero Gibbs ringing
+                        if (c3 == 0) {
+                            ch[0] = C;
+                            ch[1] = 0.25f * (N + S + W + E);
+                            ch[2] = 0.25f * (NW + NE + SW + SE);
+                        } else if (c3 == 2) {
+                            ch[2] = C;
+                            ch[1] = 0.25f * (N + S + W + E);
+                            ch[0] = 0.25f * (NW + NE + SW + SE);
                         } else {
-                            R = V;
-                            B = H;
+                            ch[1] = C;
+                            const float H = 0.5f * (W + E);
+                            const float V = 0.5f * (N + S);
+                            if (pat3[py][px ^ 1] == 0) { ch[0] = H; ch[2] = V; }
+                            else                       { ch[0] = V; ch[2] = H; }
+                        }
+                    } else {
+                        const float N2 = sample(y - 2, x);
+                        const float S2 = sample(y + 2, x);
+                        const float W2 = sample(y, x - 2);
+                        const float E2 = sample(y, x + 2);
+                        if (c3 == 0) {
+                            ch[0] = C;
+                            ch[1] = (4.0f * C + 2.0f * (N + S + E + W) - (N2 + S2 + E2 + W2)) * 0.125f;
+                            ch[2] = (6.0f * C + 2.0f * (NW + NE + SW + SE) - 1.5f * (N2 + S2 + E2 + W2)) * 0.125f;
+                        } else if (c3 == 2) {
+                            ch[2] = C;
+                            ch[1] = (4.0f * C + 2.0f * (N + S + E + W) - (N2 + S2 + E2 + W2)) * 0.125f;
+                            ch[0] = (6.0f * C + 2.0f * (NW + NE + SW + SE) - 1.5f * (N2 + S2 + E2 + W2)) * 0.125f;
+                        } else {
+                            ch[1] = C;
+                            const float H = (5.0f * C + 4.0f * (W + E) - (NW + NE + SW + SE + W2 + E2) +
+                                             0.5f * (N2 + S2)) * 0.125f;
+                            const float V = (5.0f * C + 4.0f * (N + S) - (NW + NE + SW + SE + N2 + S2) +
+                                             0.5f * (W2 + E2)) * 0.125f;
+                            if (pat3[py][px ^ 1] == 0) { ch[0] = H; ch[2] = V; }
+                            else                       { ch[0] = V; ch[2] = H; }
                         }
                     }
+
+                    // Color-safe highlight reconstruction & gentle neutral convergence:
+                    // Avoid over-correcting warm sunset halos into bluish/cyan tones:
+                    // 1) Gently lift Green (82% toward 0.5*(R+B)) above 0.94*min_L so harsh
+                    //    purple-red glints are tamed while warm sunset edges keep a natural
+                    //    slight pinkish glow.
+                    // 2) Delay desaturation to 1.15..2.15*min_L (only deep blowouts) so
+                    //    low Blue in warm sunset light is not prematurely boosted.
+                    const float max_ch = std::max({ch[0], ch[1], ch[2]});
+                    if (near_clip || max_ch > 0.94f * min_L) {
+                        const float over_t = smoothstep01(0.94f * min_L, 1.16f * min_L, max_ch);
+                        if (over_t > 0.0f) {
+                            const float rb_mid = 0.5f * (ch[0] + ch[2]);
+                            if (rb_mid > ch[1]) {
+                                ch[1] = ch[1] + (0.82f * over_t) * (rb_mid - ch[1]);
+                            }
+                            const float desat_t = smoothstep01(1.15f * min_L, 2.15f * min_L, max_ch);
+                            if (desat_t > 0.0f) {
+                                const float luma = 0.40f * ch[0] + 0.45f * ch[1] + 0.15f * ch[2];
+                                const float y_hi = 0.55f * std::max({ch[0], ch[1], ch[2]}) + 0.45f * luma;
+                                for (int c = 0; c < 3; ++c) {
+                                    ch[c] = ch[c] + desat_t * (y_hi - ch[c]);
+                                }
+                            }
+                        }
+                    }
+
+                    const float R = ch[0], G = ch[1], B = ch[2];
 
                     // Unbounded Camera -> Linear ProPhoto (no clamp)
                     const float pr = M[0] * R + M[1] * G + M[2] * B;
