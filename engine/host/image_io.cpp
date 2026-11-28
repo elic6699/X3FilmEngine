@@ -808,9 +808,13 @@ bool decode_linear_prophoto(const fs::path& path, const DecodeOptions& options, 
                             ? spk::io::decode_raw_headroom(path, decoded, error)
                             : options.raw_mode == "mono"
                                 ? spk::io::decode_raw_monochrome(path, decoded, error)
-                                : spk::io::decode_raw_compatible(
-                                      path, custom_wb ? &mul : nullptr, decoded, error,
-                                      options.xtrans_quality);
+                                : options.raw_mode == "float_opposed"
+                                    ? spk::io::decode_raw_float_opposed(
+                                          path, custom_wb ? &mul : nullptr, decoded, error,
+                                          options.xtrans_quality)
+                                    : spk::io::decode_raw_compatible(
+                                          path, custom_wb ? &mul : nullptr, decoded, error,
+                                          options.xtrans_quality);
         if (!ok) return false;
         out.width = decoded.width;
         out.height = decoded.height;

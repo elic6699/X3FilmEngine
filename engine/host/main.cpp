@@ -454,9 +454,9 @@ DecodeOptions decode_options(const Json& decode) {
     if (!decode.is_object()) throw HostError{"bad_request", "decode must be an object"};
     options.raw_mode = optional_string(decode, "raw_mode", "compatible16");
     if (options.raw_mode != "compatible16" && options.raw_mode != "headroom" &&
-        options.raw_mode != "mono")
+        options.raw_mode != "mono" && options.raw_mode != "float_opposed")
         throw HostError{"bad_request",
-                        "decode.raw_mode must be compatible16, headroom or mono"};
+                        "decode.raw_mode must be compatible16, headroom, float_opposed or mono"};
     for (const auto& kv : decode.fields()) {
         if (kv.first == "raw_mode") continue;
         if (kv.first == "white_balance") {

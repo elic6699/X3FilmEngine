@@ -109,4 +109,15 @@ bool decode_raw_monochrome(const std::filesystem::path& source,
 bool decode_raw_headroom(const std::filesystem::path& source,
                          DecodedRaw& out, std::string& error);
 
+// Unbounded Float32 Bayer RAW pipeline (X3Lumina): LibRaw unpack() -> Float32
+// black/white normalization & WB (no upper clip) -> Inpaint Opposed highlight
+// reconstruction -> unbounded Float32 Malvar-He-Cutler 5x5 demosaic ->
+// Camera-to-Linear-ProPhoto 3x3 matrix (no clamp) -> EXIF flip.
+// Non-Bayer / unsupported layouts transparently fall back to
+// decode_raw_compatible so every camera format keeps working.
+bool decode_raw_float_opposed(const std::filesystem::path& source,
+                              const std::array<float, 4>* user_mul,
+                              DecodedRaw& out, std::string& error,
+                              int xtrans_quality = 3);
+
 }  // namespace spk::io

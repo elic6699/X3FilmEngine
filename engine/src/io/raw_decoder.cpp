@@ -4,14 +4,18 @@
 #include <libraw/libraw.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <exception>
 #include <limits>
 #include <iterator>
 #include <memory>
+#include <thread>
 #include <utility>
+#include <vector>
 
 namespace spk::io {
 namespace {
@@ -519,6 +523,423 @@ bool decode_raw_headroom(const std::filesystem::path& source,
         return false;
     } catch (...) {
         error = "RAW headroom decode: unknown decoder exception";
+        return false;
+    }
+}
+
+namespace {
+
+using Mat3 = std::array<double, 9>;
+
+Mat3 mul3(const Mat3& a, const Mat3& b) {
+    Mat3 c{};
+    for (int r = 0; r < 3; ++r) {
+        for (int k = 0; k < 3; ++k) {
+            const double aik = a[r * 3 + k];
+            for (int j = 0; j < 3; ++j) c[r * 3 + j] += aik * b[k * 3 + j];
+        }
+    }
+    return c;
+}
+
+bool invert3(const Mat3& m, Mat3& inv) {
+    const double a = m[0], b = m[1], c = m[2];
+    const double d = m[3], e = m[4], f = m[5];
+    const double g = m[6], h = m[7], i = m[8];
+    const double c00 = e * i - f * h;
+    const double c01 = -(d * i - f * g);
+    const double c02 = d * h - e * g;
+    const double det = a * c00 + b * c01 + c * c02;
+    if (!std::isfinite(det) || std::fabs(det) < 1e-12) return false;
+    const double inv_det = 1.0 / det;
+    inv[0] = c00 * inv_det;
+    inv[1] = -(b * i - c * h) * inv_det;
+    inv[2] = (b * f - c * e) * inv_det;
+    inv[3] = c01 * inv_det;
+    inv[4] = (a * i - c * g) * inv_det;
+    inv[5] = -(a * f - c * d) * inv_det;
+    inv[6] = c02 * inv_det;
+    inv[7] = -(a * h - b * g) * inv_det;
+    inv[8] = (a * e - b * d) * inv_det;
+    return true;
+}
+
+}  // namespace
+
+bool decode_raw_float_opposed(const std::filesystem::path& source,
+                              const std::array<float, 4>* user_mul,
+                              DecodedRaw& out, std::string& error,
+                              int xtrans_quality) {
+    error.clear();
+    const auto total_start = Clock::now();
+    try {
+        if (source.empty()) {
+            error = "RAW open: source path is empty";
+            return false;
+        }
+        auto raw = std::make_unique<LibRaw>(LIBRAW_OPTIONS_NO_DATAERR_CALLBACK);
+        DecodedRaw decoded;
+
+        auto start = Clock::now();
+        const int open_status = raw->open_file(source.c_str());
+        decoded.timings.open_ms = elapsed_ms(start);
+        if (!libraw_ok(open_status, "RAW open", error)) return false;
+        if (!supported_compression(*raw, error)) return false;
+
+        start = Clock::now();
+        const int unpack_status = raw->unpack();
+        decoded.timings.unpack_ms = elapsed_ms(start);
+        if (!libraw_ok(unpack_status, "RAW unpack", error)) return false;
+        if (raw->error_count() != 0) {
+            error = "RAW unpack: decoder reported corrupt data";
+            return false;
+        }
+        if (!capture_source_metadata(*raw, decoded.metadata, error)) return false;
+        if (const char* name = raw->unpack_function_name()) decoded.metadata.decoder_name = name;
+
+        // Check Bayer 16-bit single-channel layout + valid rgb_cam; otherwise
+        // fall back transparently to decode_raw_compatible (e.g. X-Trans, sRAW,
+        // linear/float DNG, monochrome).
+        std::string headroom_why;
+        const auto& sizes = raw->imgdata.sizes;
+        const auto& color = raw->imgdata.color;
+        bool has_rgb_cam = false;
+        for (int r = 0; r < 3; ++r) {
+            for (int c = 0; c < 3; ++c) {
+                if (std::isfinite(color.rgb_cam[r][c]) && std::fabs(color.rgb_cam[r][c]) > 1e-6f) {
+                    has_rgb_cam = true;
+                }
+            }
+        }
+        const bool bayer_ok = supported_headroom_source(*raw, headroom_why) &&
+                              raw->imgdata.rawdata.raw_image != nullptr &&
+                              sizes.width > 4 && sizes.height > 4 &&
+                              raw->imgdata.idata.filters != 0 &&
+                              raw->imgdata.idata.filters != 9 &&
+                              has_rgb_cam;
+        if (!bayer_ok) {
+            raw.reset();
+            return decode_raw_compatible(source, user_mul, out, error, xtrans_quality);
+        }
+
+        const auto process_start = Clock::now();
+        const int w = static_cast<int>(sizes.width);
+        const int h = static_cast<int>(sizes.height);
+        const int raw_w = static_cast<int>(sizes.raw_width);
+        const int top_m = static_cast<int>(sizes.top_margin);
+        const int left_m = static_cast<int>(sizes.left_margin);
+        const uint16_t* raw_img = raw->imgdata.rawdata.raw_image;
+
+        // 1. Black & white levels per CFA channel
+        const float base_black = static_cast<float>(color.black);
+        float chan_black[4];
+        for (int c = 0; c < 4; ++c) {
+            chan_black[c] = base_black + static_cast<float>(color.cblack[c]);
+        }
+        const unsigned cb_rows = color.cblack[4];
+        const unsigned cb_cols = color.cblack[5];
+        const bool has_2d_black = (cb_rows > 0 && cb_cols > 0);
+
+        const float fallback_max = (color.maximum > 0) ? static_cast<float>(color.maximum) : 65535.0f;
+        float chan_white[4];
+        for (int c = 0; c < 4; ++c) {
+            const float lm = static_cast<float>(color.linear_max[c]);
+            chan_white[c] = (lm > chan_black[c] + 1.0f) ? lm : fallback_max;
+        }
+
+        // 2. White balance multipliers (normalize min channel to 1.0)
+        float wb[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+        if (user_mul != nullptr) {
+            bool valid = true;
+            for (int c = 0; c < 3; ++c) {
+                if (!std::isfinite((*user_mul)[c]) || (*user_mul)[c] <= 0.0f) valid = false;
+            }
+            if (valid) {
+                for (int c = 0; c < 4; ++c) wb[c] = (*user_mul)[c];
+            }
+        } else {
+            for (int c = 0; c < 4; ++c) wb[c] = color.cam_mul[c];
+        }
+        if (!std::isfinite(wb[3]) || wb[3] <= 0.0f) wb[3] = wb[1];
+        if (!std::isfinite(wb[0]) || wb[0] <= 0.0f ||
+            !std::isfinite(wb[1]) || wb[1] <= 0.0f ||
+            !std::isfinite(wb[2]) || wb[2] <= 0.0f) {
+            wb[0] = wb[1] = wb[2] = wb[3] = 1.0f;
+        }
+        const float min_wb = std::min({wb[0], wb[1], wb[2]});
+        const float wb_norm[3] = {wb[0] / min_wb, wb[1] / min_wb, wb[2] / min_wb};
+
+        // Determine 2x2 Bayer pattern parity: pat[y&1][x&1] in {0=R, 1=G, 2=B}
+        uint8_t pat3[2][2];
+        uint8_t pat4[2][2];
+        for (int py = 0; py < 2; ++py) {
+            for (int px = 0; px < 2; ++px) {
+                const int c4 = raw->COLOR(py, px) & 3;
+                pat4[py][px] = static_cast<uint8_t>(c4);
+                pat3[py][px] = static_cast<uint8_t>(c4 == 3 ? 1 : c4);
+            }
+        }
+
+        // 3. Unbounded Float32 Bayer normalization + WB + clip detection
+        const size_t npix = static_cast<size_t>(w) * static_cast<size_t>(h);
+        std::vector<float> bayer(npix);
+        std::vector<uint8_t> clipped(npix, 0);
+        size_t clipped_count = 0;
+
+        for (int y = 0; y < h; ++y) {
+            const uint16_t* src_row = raw_img + static_cast<size_t>(y + top_m) * static_cast<size_t>(raw_w) + left_m;
+            const size_t row_off = static_cast<size_t>(y) * static_cast<size_t>(w);
+            const int py = y & 1;
+            for (int x = 0; x < w; ++x) {
+                const int px = x & 1;
+                const int c4 = pat4[py][px];
+                const int c3 = pat3[py][px];
+                float blk = chan_black[c4];
+                if (has_2d_black) {
+                    blk += static_cast<float>(color.cblack[6 + (static_cast<unsigned>(y) % cb_rows) * cb_cols +
+                                                           (static_cast<unsigned>(x) % cb_cols)]);
+                }
+                const float denom = std::max(chan_white[c4] - blk, 1.0f);
+                const float norm = (static_cast<float>(src_row[x]) - blk) / denom;
+                bayer[row_off + static_cast<size_t>(x)] = norm * wb_norm[c3];
+                if (norm >= 0.985f) {
+                    clipped[row_off + static_cast<size_t>(x)] = 1;
+                    ++clipped_count;
+                }
+            }
+        }
+
+        // 4. Inpaint Opposed highlight reconstruction (only if any pixels clipped)
+        if (clipped_count > 0) {
+            double chrom_sum[3] = {0.0, 0.0, 0.0};
+            size_t chrom_cnt[3] = {0, 0, 0};
+
+            // Estimate global smooth chrominance offset per channel
+            for (int y = 1; y < h - 1; ++y) {
+                const int py = y & 1;
+                for (int x = 1; x < w - 1; ++x) {
+                    const size_t idx = static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x);
+                    if (clipped[idx]) continue;
+                    const int c3 = pat3[py][x & 1];
+                    const float val = bayer[idx];
+                    if (val <= 0.05f) continue;
+
+                    float other_sum = 0.0f;
+                    float other_min = 1e30f;
+                    float other_max = -1e30f;
+                    int other_n = 0;
+                    bool any_clip = false;
+                    for (int dy = -1; dy <= 1; ++dy) {
+                        const int ny = y + dy;
+                        const size_t nrow = static_cast<size_t>(ny) * static_cast<size_t>(w);
+                        for (int dx = -1; dx <= 1; ++dx) {
+                            const int nx = x + dx;
+                            const size_t nidx = nrow + static_cast<size_t>(nx);
+                            if (clipped[nidx]) { any_clip = true; break; }
+                            const int nc3 = pat3[ny & 1][nx & 1];
+                            if ((c3 != 1 && nc3 == 1) || (c3 == 1 && nc3 != 1)) {
+                                const float nv = bayer[nidx];
+                                other_sum += nv;
+                                other_min = std::min(other_min, nv);
+                                other_max = std::max(other_max, nv);
+                                ++other_n;
+                            }
+                        }
+                        if (any_clip) break;
+                    }
+                    if (any_clip || other_n == 0) continue;
+                    if ((other_max - other_min) > 0.25f * wb_norm[c3]) continue;
+                    const float ref = other_sum / static_cast<float>(other_n);
+                    chrom_sum[c3] += static_cast<double>(val - ref);
+                    ++chrom_cnt[c3];
+                }
+            }
+
+            float chrom[3] = {0.0f, 0.0f, 0.0f};
+            for (int c = 0; c < 3; ++c) {
+                if (chrom_cnt[c] > 0) {
+                    chrom[c] = static_cast<float>(chrom_sum[c] / static_cast<double>(chrom_cnt[c]));
+                }
+            }
+
+            // Reconstruct clipped pixels from unclipped opposite channels + chrominance
+            std::vector<float> bayer_recon = bayer;
+            for (int y = 1; y < h - 1; ++y) {
+                const int py = y & 1;
+                for (int x = 1; x < w - 1; ++x) {
+                    const size_t idx = static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x);
+                    if (!clipped[idx]) continue;
+                    const int c3 = pat3[py][x & 1];
+                    float unclip_sum = 0.0f;
+                    int unclip_n = 0;
+                    float all_sum = 0.0f;
+                    int all_n = 0;
+                    for (int dy = -1; dy <= 1; ++dy) {
+                        const int ny = y + dy;
+                        const size_t nrow = static_cast<size_t>(ny) * static_cast<size_t>(w);
+                        for (int dx = -1; dx <= 1; ++dx) {
+                            const int nx = x + dx;
+                            const int nc3 = pat3[ny & 1][nx & 1];
+                            if ((c3 != 1 && nc3 == 1) || (c3 == 1 && nc3 != 1)) {
+                                const size_t nidx = nrow + static_cast<size_t>(nx);
+                                const float nv = bayer[nidx];
+                                all_sum += nv;
+                                ++all_n;
+                                if (!clipped[nidx]) {
+                                    unclip_sum += nv;
+                                    ++unclip_n;
+                                }
+                            }
+                        }
+                    }
+                    const float ref = (unclip_n > 0)
+                                          ? (unclip_sum / static_cast<float>(unclip_n))
+                                          : (all_n > 0 ? all_sum / static_cast<float>(all_n) : bayer[idx]);
+                    const float recon = ref + chrom[c3];
+                    if (recon > bayer_recon[idx]) bayer_recon[idx] = recon;
+                }
+            }
+            bayer.swap(bayer_recon);
+        }
+
+        // 5. Camera -> Linear ProPhoto 3x3 matrix (exact inverse of sRGB/ProPhoto D50)
+        static constexpr Mat3 kSRGBToXYZD50 = {
+            0.4360747, 0.3850649, 0.1430804,
+            0.2225045, 0.7168786, 0.0606169,
+            0.0139322, 0.0971045, 0.7141733
+        };
+        static constexpr Mat3 kProPhotoToXYZD50 = {
+            0.7976749, 0.1351917, 0.0313534,
+            0.2880402, 0.7118741, 0.0000857,
+            0.0000000, 0.0000000, 0.8252100
+        };
+        Mat3 xyz_to_prophoto{};
+        if (!invert3(kProPhotoToXYZD50, xyz_to_prophoto)) {
+            raw.reset();
+            return decode_raw_compatible(source, user_mul, out, error, xtrans_quality);
+        }
+        Mat3 rgb_cam_mat{};
+        for (int r = 0; r < 3; ++r) {
+            for (int c = 0; c < 3; ++c) {
+                rgb_cam_mat[r * 3 + c] = static_cast<double>(color.rgb_cam[r][c]);
+            }
+        }
+        const Mat3 cam_to_prophoto = mul3(xyz_to_prophoto, mul3(kSRGBToXYZD50, rgb_cam_mat));
+        float M[9];
+        for (int i = 0; i < 9; ++i) M[i] = static_cast<float>(cam_to_prophoto[i]);
+
+        // 6. Unbounded Float32 Malvar-He-Cutler 5x5 Demosaic + Matrix + EXIF Flip
+        const int flip = sizes.flip;
+        const int out_w = (flip & 4) ? h : w;
+        const int out_h = (flip & 4) ? w : h;
+        std::vector<float> rgb(npix * 3);
+
+        auto sample = [&](int y, int x) -> float {
+            const int cy = std::clamp(y, 0, h - 1);
+            const int cx = std::clamp(x, 0, w - 1);
+            return bayer[static_cast<size_t>(cy) * static_cast<size_t>(w) + static_cast<size_t>(cx)];
+        };
+
+        const unsigned hw_threads = std::max(1u, std::min(8u, std::thread::hardware_concurrency()));
+        auto worker = [&](int y0, int y1) {
+            for (int y = y0; y < y1; ++y) {
+                const int py = y & 1;
+                for (int x = 0; x < w; ++x) {
+                    const int px = x & 1;
+                    const int c3 = pat3[py][px];
+                    const float C  = sample(y, x);
+                    const float N  = sample(y - 1, x);
+                    const float S  = sample(y + 1, x);
+                    const float W  = sample(y, x - 1);
+                    const float E  = sample(y, x + 1);
+                    const float NW = sample(y - 1, x - 1);
+                    const float NE = sample(y - 1, x + 1);
+                    const float SW = sample(y + 1, x - 1);
+                    const float SE = sample(y + 1, x + 1);
+                    const float N2 = sample(y - 2, x);
+                    const float S2 = sample(y + 2, x);
+                    const float W2 = sample(y, x - 2);
+                    const float E2 = sample(y, x + 2);
+
+                    float R, G, B;
+                    if (c3 == 0) {  // Red site
+                        R = C;
+                        G = (4.0f * C + 2.0f * (N + S + E + W) - (N2 + S2 + E2 + W2)) * 0.125f;
+                        B = (6.0f * C + 2.0f * (NW + NE + SW + SE) - 1.5f * (N2 + S2 + E2 + W2)) * 0.125f;
+                    } else if (c3 == 2) {  // Blue site
+                        B = C;
+                        G = (4.0f * C + 2.0f * (N + S + E + W) - (N2 + S2 + E2 + W2)) * 0.125f;
+                        R = (6.0f * C + 2.0f * (NW + NE + SW + SE) - 1.5f * (N2 + S2 + E2 + W2)) * 0.125f;
+                    } else {  // Green site
+                        G = C;
+                        const float H = (5.0f * C + 4.0f * (W + E) - (NW + NE + SW + SE + W2 + E2) +
+                                         0.5f * (N2 + S2)) * 0.125f;
+                        const float V = (5.0f * C + 4.0f * (N + S) - (NW + NE + SW + SE + N2 + S2) +
+                                         0.5f * (W2 + E2)) * 0.125f;
+                        if (pat3[py][px ^ 1] == 0) {
+                            R = H;
+                            B = V;
+                        } else {
+                            R = V;
+                            B = H;
+                        }
+                    }
+
+                    // Unbounded Camera -> Linear ProPhoto (no clamp)
+                    const float pr = M[0] * R + M[1] * G + M[2] * B;
+                    const float pg = M[3] * R + M[4] * G + M[5] * B;
+                    const float pb = M[6] * R + M[7] * G + M[8] * B;
+
+                    // Apply EXIF flip on write
+                    int sy = (flip & 2) ? (h - 1 - y) : y;
+                    int sx = (flip & 1) ? (w - 1 - x) : x;
+                    const int dr = (flip & 4) ? sx : sy;
+                    const int dc = (flip & 4) ? sy : sx;
+                    const size_t dst = (static_cast<size_t>(dr) * static_cast<size_t>(out_w) +
+                                        static_cast<size_t>(dc)) * 3;
+                    rgb[dst]     = pr;
+                    rgb[dst + 1] = pg;
+                    rgb[dst + 2] = pb;
+                }
+            }
+        };
+
+        if (hw_threads <= 1 || h < 64) {
+            worker(0, h);
+        } else {
+            std::vector<std::thread> threads;
+            threads.reserve(hw_threads);
+            const int chunk = (h + static_cast<int>(hw_threads) - 1) / static_cast<int>(hw_threads);
+            for (unsigned t = 0; t < hw_threads; ++t) {
+                const int y0 = static_cast<int>(t) * chunk;
+                const int y1 = std::min(h, y0 + chunk);
+                if (y0 < y1) threads.emplace_back(worker, y0, y1);
+            }
+            for (auto& th : threads) th.join();
+        }
+
+        decoded.timings.process_ms = elapsed_ms(process_start);
+        std::copy(std::begin(wb_norm), std::end(wb_norm), decoded.metadata.post_scale_pre_mul.begin());
+        decoded.metadata.post_scale_pre_mul[3] = wb_norm[1];
+        for (unsigned row = 0; row < 3; ++row)
+            for (unsigned col = 0; col < 4; ++col)
+                decoded.metadata.rgb_cam[row * 4 + col] = color.rgb_cam[row][col];
+        decoded.metadata.postprocess_black = color.black;
+        decoded.metadata.postprocess_maximum = color.maximum;
+        decoded.metadata.headroom_enabled = true;
+        decoded.metadata.white_balance_exposure_restore = 1.0f;
+        for (int i = 0; i < 9; ++i) decoded.metadata.camera_to_output[i] = M[i];
+        decoded.width = static_cast<uint32_t>(out_w);
+        decoded.height = static_cast<uint32_t>(out_h);
+        decoded.rgb = std::move(rgb);
+        decoded.timings.total_ms = elapsed_ms(total_start);
+        out = std::move(decoded);
+        return true;
+    } catch (const std::exception& exception) {
+        error = std::string("RAW float_opposed decode: ") + exception.what();
+        return false;
+    } catch (...) {
+        error = "RAW float_opposed decode: unknown decoder exception";
         return false;
     }
 }
