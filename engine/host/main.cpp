@@ -1575,9 +1575,15 @@ Json m_decode_raw_frame(const Request& q, std::vector<uint8_t>& payload) {
     if (!lc.focal.empty())  lens.set("focal", str(lc.focal));
     if (!lc.reason.empty()) lens.set("reason", str(lc.reason));
     r.set("lens_correction", std::move(lens));
+    /* applied 报「这一帧真的重建了像素」，不是回显请求。
+     * strength>0 只说明要重建；整幅没有到顶像素时解码器直接短路（clipped=0），
+     * 那时 applied 必须是 false —— 旧写法按 strength>0 报 true，让调用方和日志
+     * 都误以为重建发生了。真值由 raw_decoder 的 ReconstructResult.any_clipped
+     * 带出来（image_io 已填进 metadata），这里只是把它对外暴露。 */
     Json hlr = Json::object();
     hlr.set("strength", number(options.highlight_reconstruct));
-    hlr.set("applied", Json(options.highlight_reconstruct > 0.0));
+    hlr.set("applied", Json(d.probe.metadata.highlight_reconstruct_applied));
+    hlr.set("clipped", number(double(d.probe.metadata.highlight_clipped_pixels)));
     r.set("highlight_reconstruct", std::move(hlr));
     return r;
 }

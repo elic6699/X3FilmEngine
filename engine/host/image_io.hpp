@@ -32,6 +32,11 @@ struct Metadata {
     int orientation = 1;   // EXIF 1..8, of the file as stored
     // RAW only: the as-shot illuminant as Temperature/Tint (white_balance.hpp).
     std::optional<double> as_shot_temperature_k, as_shot_tint;
+    // RAW only: inpaint-opposed highlight reconstruction **as it actually ran**,
+    // not as requested. applied 只在真的有到顶像素被重建时为 true（解码器
+    // ReconstructResult.any_clipped）；请求了但整幅没有裁剪像素时是 false。
+    bool highlight_reconstruct_applied = false;
+    std::uint64_t highlight_clipped_pixels = 0;
 };
 
 enum class FileKind { Raw, Tiff, Jpeg, Png, Unknown };

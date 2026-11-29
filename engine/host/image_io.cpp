@@ -807,6 +807,11 @@ bool decode_linear_prophoto(const fs::path& path, const DecodeOptions& options, 
                                       path, custom_wb ? &mul : nullptr, decoded, error,
                                       options.highlight_reconstruct);
         if (!ok) return false;
+        /* 重建统计往 probe 带一层：调用方（decode_raw_frame 的回包）要报「这一帧
+         * 真的重建了没有、重建了多少像素」，不能拿请求参数当结论。 */
+        probe.metadata.highlight_reconstruct_applied =
+            decoded.metadata.highlight_reconstruct_applied;
+        probe.metadata.highlight_clipped_pixels = decoded.metadata.highlight_clipped_pixels;
         /* SPK_TIMING=1：把 LibRaw 的三段拆开报出来（unpack = 读+解压+raw2image，
          * process = 去马赛克 + scale_colors + convert_to_rgb）。 */
         if (const char* t = std::getenv("SPK_TIMING"); t && *t && *t != '0')
