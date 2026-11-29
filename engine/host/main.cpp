@@ -34,6 +34,7 @@
 #include "image_io.hpp"
 #include "generic_develop.hpp"
 #include "luma_finish.hpp"
+#include "tone_equalizer.hpp"
 #include "json.hpp"
 #include "lensfun_correction.hpp"
 #include "output.hpp"
@@ -425,6 +426,11 @@ DecodeOptions decode_options(const Json& decode) {
     if (decode.is_null()) return options;
     if (!decode.is_object()) throw HostError{"bad_request", "decode must be an object"};
     options.raw_mode = optional_string(decode, "raw_mode", "compatible16");
+    /* 3.5.102：外壳与 Mac 统一默认请求 float_opposed（无界浮点 + opposed
+     * 高光重建，实现在共享的 raw_decoder.cpp / headroom 路径）。Windows host
+     * 的既有模式名是 headroom，这里做别名，避免外壳因 bad_request 退回
+     * compatible16，把粉色环/紫红/偏蓝那套修复一起丢掉。 */
+    if (options.raw_mode == "float_opposed") options.raw_mode = "headroom";
     if (options.raw_mode != "compatible16" && options.raw_mode != "headroom" &&
         options.raw_mode != "mono")
         throw HostError{"bad_request",
@@ -964,6 +970,58 @@ static void linear_prophoto_to_linear_srgb(const std::vector<float>& lin, uint32
     });
 }
 
+/* 线性 ProPhoto → 线性 sRGB（**不夹负值、不砍 >1**）。与 Mac GenericRAW.convertGamut
+ * 同一口径；tone_equalizer 的亮度图与增益要吃到真实的越界高光余量。既有
+ * linear_prophoto_to_linear_srgb 供 fill light 用且夹了负值，这里另开一条。 */
+static void prophoto_to_linear_srgb_unbounded(const std::vector<float> &lin,
+                                              uint32_t w, uint32_t h,
+                                              std::vector<float> &out) {
+    static const double m[9] = {
+         2.0341864, -0.7273632, -0.3068354,
+        -0.2286284,  1.2315863, -0.0029359,
+        -0.0085190, -0.1532727,  1.1616103
+    };
+    const size_t n = std::min(lin.size() / 3, size_t(w) * h);
+    out.assign(n * 3, 0.0f);
+    if (!w || !h) return;
+    spkhost::graw::parallel_rows(h, [&](uint32_t y0, uint32_t y1) {
+        for (uint32_t y = y0; y < y1; ++y) {
+            const size_t rowEnd = std::min(n, (size_t(y) + 1) * w);
+            for (size_t i = size_t(y) * w; i < rowEnd; ++i) {
+                const double r = lin[i * 3], g = lin[i * 3 + 1], b = lin[i * 3 + 2];
+                for (int c = 0; c < 3; ++c)
+                    out[i * 3 + c] = float(m[c * 3] * r + m[c * 3 + 1] * g + m[c * 3 + 2] * b);
+            }
+        }
+    });
+}
+
+/* 线性 sRGB → 线性 ProPhoto（只做矩阵，不做 OETF，不夹负值）。C 核心
+ * kSRGBToProPhoto 的数值抄本；tone_equalizer 在线性 sRGB 域施加后要把帧换回
+ * ProPhoto 才能续接下面的曝光 / WB / fill 链。中性灰 (v,v,v) → (v,v,v)。 */
+static void linear_srgb_to_linear_prophoto(const std::vector<float> &lin,
+                                           uint32_t w, uint32_t h,
+                                           std::vector<float> &out) {
+    static const double m[9] = {
+        0.5292864, 0.3300948, 0.1406435,
+        0.0982955, 0.8735194, 0.0281722,
+        0.0168516, 0.1176804, 0.8656226
+    };
+    const size_t n = std::min(lin.size() / 3, size_t(w) * h);
+    out.assign(n * 3, 0.0f);
+    if (!w || !h) return;
+    spkhost::graw::parallel_rows(h, [&](uint32_t y0, uint32_t y1) {
+        for (uint32_t y = y0; y < y1; ++y) {
+            const size_t rowEnd = std::min(n, (size_t(y) + 1) * w);
+            for (size_t i = size_t(y) * w; i < rowEnd; ++i) {
+                const double r = lin[i * 3], g = lin[i * 3 + 1], b = lin[i * 3 + 2];
+                for (int c = 0; c < 3; ++c)
+                    out[i * 3 + c] = float(m[c * 3] * r + m[c * 3 + 1] * g + m[c * 3 + 2] * b);
+            }
+        }
+    });
+}
+
 /* 线性 sRGB → sRGB 编码值。与 linear_prophoto_to_srgb_float 的 OETF 同式，
  * 但**不把线性值先夹到 1**：Fill Light 正档会把暗部整体抬过 1，硬夹会让高光
  * 失去肩部形状（原版 X3FCore 一路用 double 带着余量走）。输出允许 >1，
@@ -1090,6 +1148,12 @@ static void apply_tone_srgb(std::vector<float>& s, uint32_t w, uint32_t h, const
  * result.format / color_space follow `output`; payload is the corresponding
  * byte stream. `jpeg` encodes inside the host, so a 100 MP export never
  * pushes a 1 GB float frame across the pipe.
+ *   output_path     optional; when set and output is tiff16/dng, the encoded
+ *                   file is written directly by the host and payload stays
+ *                   empty (result.written_path marks it). Needed for 100 MP
+ *                   TIFF: 8746x11662 x 6 B = 612 MB would otherwise blow the
+ *                   shell's response-frame limit. Omitted => legacy behavior
+ *                   byte-for-byte. `overwrite` defaults to true.
  */
 /* 通用 RAW 解码帧缓存（3.5.50）：LibRaw 全尺寸 AHD 解码是整条链最贵的一段，
  * 以前每发一次 decode_raw_frame 都从磁盘重解一遍，拖一根滑杆就付一次几秒~
@@ -1136,10 +1200,26 @@ Json m_decode_raw_frame(const Request& q, std::vector<uint8_t>& payload) {
     const uint32_t long_edge = uint32_t(std::max(0, q.params.at("long_edge").as_int(0)));
     const DecodeOptions options = decode_options(q.params.at("decode"));
     const std::string output = optional_string(q.params, "output", "rgb_f32le");
-    if (output != "rgb_f32le" && output != "rgba8" && output != "jpeg" &&
-        output != "tiff16" && output != "dng")
-        throw HostError{"bad_request", "output must be rgb_f32le, rgba8, jpeg, tiff16 or dng"};
+    if (output != "rgb_f32le" && output != "rgb_f32le_lin" && output != "rgba8" &&
+        output != "jpeg" && output != "tiff16" && output != "rgb16" && output != "dng")
+        throw HostError{"bad_request", "output must be rgb_f32le, rgb_f32le_lin, rgba8, jpeg, tiff16, rgb16 or dng"};
+    /* 3.5.104：rgb_f32le_lin = 「线性整备帧」。只施加 develop 里的线性域算子
+     * （TE 阴影/高光、曝光 EV、WB 三通道与色温色调、Fill Light），输出线性
+     * ProPhoto float —— 给外壳的 Fotufilm 32 位入口用：引擎前面绝不能再有
+     * sRGB 编码/显示域曲线（那是「双重 tone map」，也是通用 RAW 的 Fotufilm
+     * 看起来比 X3F 亮、高光没余量的根因）。rgb_f32le 是解码原帧（一个
+     * develop 键都不认），两者域相同、加工深度不同。 */
+    const bool linearOnlyOut = (output == "rgb_f32le_lin");
     const int quality = std::min(100, std::max(1, q.params.at("quality").as_int(92)));
+    /* 3.5.93：亿级像素通用 RAW 的 tiff16 是未压缩 48bpp，整文件 ≈ 600 MB，
+     * 经 stdout 帧协议回传会撞宿主上限。外壳传了 output_path 时 host 直接写盘，
+     * payload 留空、result.written_path 作确认；不传则行为逐字不变（老调用方、
+     * 预览/缩略图都走原路径）。dng 同理（线性 16 位也是 6 B/px）。 */
+    const std::string outputPath = optional_string(q.params, "output_path");
+    const bool directWrite = !outputPath.empty() &&
+                             (output == "tiff16" || output == "dng");
+    if (!outputPath.empty() && !directWrite)
+        throw HostError{"bad_request", "output_path is only valid for tiff16/dng"};
 
     /* SPK_TIMING=1：把这一帧的时间拆成 decode / convert / encode 打到 stderr。
      * 只影响日志，不影响任何输出字节。LibRaw 解码是大头，量出来才知道往哪投。 */
@@ -1276,8 +1356,10 @@ Json m_decode_raw_frame(const Request& q, std::vector<uint8_t>& payload) {
     } else {
         std::vector<uint8_t> rgb8, rgba8;
         std::vector<float> srgb;
-        if (neutral && output != "tiff16") {
-            /* 零滑杆 = 3.5.49 的原路径，逐位一致（零回归铁律）。 */
+        if (neutral && output != "tiff16" && output != "rgb16" && !linearOnlyOut) {
+            /* 零滑杆 = 3.5.49 的原路径，逐位一致（零回归铁律）。
+             * tiff16 / rgb16 排除：这两档要 16 位显示域码值，必须走下面的 srgb
+             * float 量化链，不进这条 8 位快车道。 */
             if (output == "jpeg") {
                 linear_prophoto_to_srgb8(d.frame.rgb, w, h, rgb8, nullptr);
             } else {
@@ -1296,6 +1378,26 @@ Json m_decode_raw_frame(const Request& q, std::vector<uint8_t>& payload) {
              * 强度也在这一域；随后转 sRGB 浮点再施加影调 / 曲线 / HSL / 色彩
              * 分离 / 黑白 / 锐度。custom_wb 已在 decode 阶段完成。 */
             std::vector<float> lin = d.frame.rgb;
+
+            /* 3.5.103：高光 / 阴影改为与 X3F、Mac 同一套引导滤波分区色调映射。
+             * Mac 在 linear sRGB 域跑 GenericToneEqualizer，X3F 侧跑
+             * X3L_ApplyToneEqualizer；两条链都在**曝光增益施加前**的线性帧上做，
+             * exposure 只作为 log2 图的偏移传入，实际 EV 增益仍在下面施加。
+             * 换域矩阵互逆且不夹负值 / 越界值，广色域语义不变（见函数注释）。
+             * 施加后把 tone.shadow/highlight 归零，apply_tone_srgb 不再重复施加
+             * 老式分区幂曲线；零滑杆 / 环境变量禁用时整段跳过，逐位直通。 */
+            if (tone.shadow != 0.0 || tone.highlight != 0.0) {
+                std::vector<float> linSRGB, teSRGB;
+                prophoto_to_linear_srgb_unbounded(lin, w, h, linSRGB);
+                if (tone_equalizer::apply(linSRGB.data(), w, h,
+                                          tone.shadow, tone.highlight, tone.exposure,
+                                          teSRGB)) {
+                    linear_srgb_to_linear_prophoto(teSRGB, w, h, lin);
+                    tone.shadow = 0.0;
+                    tone.highlight = 0.0;
+                }
+            }
+
             /* Fill Light 的增益图必须在**未做曝光/白平衡**的线性帧上算：
              * X3FCore 是 build_fill_gain(src8) 之后才在 apply_row 里乘 WB/曝光
              * 增益，所以曝光滑杆不会连带改变填充光的提亮量。 */
@@ -1329,23 +1431,52 @@ Json m_decode_raw_frame(const Request& q, std::vector<uint8_t>& payload) {
             }
             spkhost::graw::apply_wb_gain(lin, dev);
             if (!grawGain.empty()) {
-                /* 线性 ProPhoto → 线性 sRGB（只做矩阵）→ 乘增益 → sRGB 编码。 */
+                /* 线性 ProPhoto → 线性 sRGB（只做矩阵）→ 乘增益 →（编码 / 或换回）。 */
                 std::vector<float> linsrgb;
                 linear_prophoto_to_linear_srgb(lin, w, h, linsrgb);
-                lin.clear();
-                lin.shrink_to_fit();
+                if (!linearOnlyOut) {
+                    lin.clear();
+                    lin.shrink_to_fit();
+                }
                 spkhost::graw::apply_fill_gain(linsrgb, w, h, grawGain);
-                srgb_encode_float(linsrgb, w, h);
-                srgb = std::move(linsrgb);
+                if (linearOnlyOut) {
+                    /* 线性整备帧要回到 ProPhoto（外壳按这个域做色域换算）。 */
+                    linear_srgb_to_linear_prophoto(linsrgb, w, h, lin);
+                } else {
+                    srgb_encode_float(linsrgb, w, h);
+                    srgb = std::move(linsrgb);
+                }
+            } else if (linearOnlyOut) {
+                /* 没有 Fill Light：lin 已经是整备好的线性 ProPhoto，直接留着。 */
             } else {
                 linear_prophoto_to_srgb_float(lin, w, h, srgb);
                 lin.clear();
                 lin.shrink_to_fit();     /* 100 MP 全幅时别白占 1.2 GB */
             }
-            if (!toneIsIdentity(tone)) apply_tone_srgb(srgb, w, h, tone);
-            if (!spkhost::graw::identity(dev)) spkhost::graw::apply_display(srgb, w, h, dev);
-            mark("convert");
-            if (output == "tiff16") {
+            /* 显示域观感（对比度/饱和度/曲线/分色 HSL/色彩分离/黑白/锐度）：
+             * 线性整备帧**一概不做** —— 那些归外壳的引擎后第二段。 */
+            if (!linearOnlyOut) {
+                if (!toneIsIdentity(tone)) apply_tone_srgb(srgb, w, h, tone);
+                if (!spkhost::graw::identity(dev)) spkhost::graw::apply_display(srgb, w, h, dev);
+                mark("convert");
+            }
+            if (linearOnlyOut) {
+                /* ── 线性整备帧出口（rgb_f32le_lin）─────────────────────────
+                 * 到这里为止施加的正好是「相机侧」那一层：TE 阴影/高光、
+                 * 曝光 EV、WB（三通道 + 色温色调）、Fill Light。**不**编码
+                 * sRGB，**不**动显示域算子（见上一段的 if）。
+                 * 域与 rgb_f32le 相同（线性 ProPhoto），换域/打包由外壳做。 */
+                payload.resize(size_t(pixels) * 3 * sizeof(float));
+                std::memcpy(payload.data(), lin.data(), payload.size());
+                format = "rgb_f32le";
+                color_space = "linear_prophoto";
+                row_bytes = double(w) * 12;
+                mark("pack");
+            } else if (output == "tiff16" || output == "rgb16") {
+                /* 显示域 sRGB 16 位码值。tiff16 编码成文件；rgb16 直接回 RGB
+                 * 裸像素（LE uint16，w*h*3）—— 给外壳的胶片链当输入（胶片引擎
+                 * 吃显示域码值，与 X3F tif16 那条 X3L_ApplyFilm16 同域）。两档
+                 * 的量化值逐位相同，只是出口不同。 */
                 std::vector<uint16_t> rgb16(pixels * 3);
                 spkhost::graw::parallel_rows(h, [&](uint32_t y0, uint32_t y1) {
                     const size_t from = size_t(y0) * w * 3, to = size_t(y1) * w * 3;
@@ -1353,12 +1484,22 @@ Json m_decode_raw_frame(const Request& q, std::vector<uint8_t>& payload) {
                         rgb16[i] = uint16_t(std::lround(clamp_unit(srgb[i]) * 65535.0));
                 });
                 mark("quantize");
-                const Exif exif = exif_of(d.probe.metadata);
-                if (!encode_tiff(rgb16.data(), w, h, 16, icc, payload, error, &exif))
-                    throw HostError{"io_error", error};
-                mark("encode");
-                format = "tiff16";
-                color_space = "sRGB";
+                if (output == "rgb16") {
+                    /* 裸像素回管道：100 MP × 6 B ≈ 600 MB，帧上限 2 GiB 容得下。
+                     * 不做 output_path 直写（directWrite 只认 tiff16/dng）。 */
+                    payload.resize(rgb16.size() * sizeof(uint16_t));
+                    std::memcpy(payload.data(), rgb16.data(), payload.size());
+                    format = "rgb16";
+                    color_space = "sRGB";
+                    row_bytes = double(w) * 6;
+                } else {
+                    const Exif exif = exif_of(d.probe.metadata);
+                    if (!encode_tiff(rgb16.data(), w, h, 16, icc, payload, error, &exif))
+                        throw HostError{"io_error", error};
+                    mark("encode");
+                    format = "tiff16";
+                    color_space = "sRGB";
+                }
             } else {
                 srgb_float_to_bytes(srgb, w, h, rgb8,
                                     output == "jpeg" ? nullptr : &rgba8);
@@ -1388,6 +1529,17 @@ Json m_decode_raw_frame(const Request& q, std::vector<uint8_t>& payload) {
             color_space = "sRGB";
         }
     }
+    /* 3.5.93：直写盘档 —— 编码结果整文件落盘后清空 payload，只回 JSON。
+     * 外壳 DeleteFileW 过目标（overwrite 语义已在外壳判定），这里 overwrite=true。
+     * 原子写保证半途失败不留下残缺 TIFF。 */
+    size_t resultBytes = payload.size();
+    if (directWrite) {
+        std::string writeError;
+        if (!write_file_atomic(utf8_path(outputPath), payload, true, writeError))
+            throw HostError{"io_error", "write output_path: " + writeError};
+        payload.clear();
+        mark("write");
+    }
     if (timing)
         log_line(1, "decode_raw_frame " + std::to_string(w) + "x" + std::to_string(h) +
                         " " + output + ": " + tLine +
@@ -1401,7 +1553,9 @@ Json m_decode_raw_frame(const Request& q, std::vector<uint8_t>& payload) {
     r.set("format", str(format));
     r.set("color_space", str(color_space));
     if (row_bytes > 0) r.set("row_bytes", number(row_bytes));
-    r.set("bytes", number(double(payload.size())));
+    r.set("bytes", number(double(resultBytes)));
+    if (directWrite)
+        r.set("written_path", str(outputPath));   /* 外壳据此确认已落盘 */
     r.set("orientation_applied", Json(true));
     r.set("kind", str(kind_name(d.probe.kind)));
     r.set("metadata", metadata_json(d.probe.metadata));
