@@ -207,6 +207,10 @@ enum class Edge120 {
     Fuji,       // one edge only, 5x7 dots: the maker's mark (the host's), "13 <", the stock, a roll number
     CineStill,  // "13" and a long wedge pointing back at it on one edge; a batch number and the name on the other
 };
+// Fujifilm's factory edge stripes, measured on the owner's X-Tra 400 135_sprocket
+// strip (31.5 px/mm), from each film edge: green 2.83 mm (0.33 wide, solid), red
+// 3.73 mm (0.65 wide, 19 mm on and 19 off). Which stocks: `edge_stripes_135`.
+constexpr double kStripeG = 2.83, kStripeGW = 0.33, kStripeR = 3.73, kStripeRW = 0.65, kStripePeriod = 38.0;
 struct EdgeLook {
     const char* stock;
     Edge135 k135;
@@ -215,7 +219,13 @@ struct EdgeLook {
     double ev;          // its exposure, stops over 18 % grey
     bool light_numbers; // Kodak layout: regular-weight numbers and name tail (C200)
     const char* code;   // Fuji 120: the code after the stock name ("EFCDCD" on Pro 400H), or ""
+    bool stripes = false;
 };
+// Fujifilm's factory edge stripes (green 2.83 mm, red 3.73 mm from each edge) are the colour
+// negatives' edge: every stock with Fujifilm's negative 135 layout carries them, so a Fujifilm
+// negative added later needs only its table row; a stock of another family carries them only
+// by its own flag. Never the slides' layout (Velvia, Provia, Acros), never 120.
+constexpr bool edge_stripes_135(Edge135 family, bool flag) { return family == Edge135::FujiNeg || flag; }
 // Colours: the references' marks against their own rebate, as (R, G, B) of
 // the brightest third of the ink, normalised to the largest. Kodak negatives
 // read tan to peach -- Portra 800 (1, .74, .35), UltraMax (1, .80, .57),
@@ -961,10 +971,21 @@ bool Pipeline::overscan_layout(uint32_t frame_w, uint32_t frame_h, std::string& 
     // --- light colours, through this film's own sensitivity ----------------
     const std::string& ref = params_.film.info.reference_illuminant;
     const double rear[3] = {1.0, 1.0, 0.0}, front[3] = {1.0, 1.0, 1.0};
-    const double* edge_t = edge_look_for(params_.film.info.stock).layer;   // the maker's edge printer
+    const EdgeLook& striped = edge_look_for(params_.film.info.stock);
+    const double* edge_t = striped.layer;   // the maker's edge printer
     light_weights(*colour_, *blob_, film_sensitivity_edge_, ref, 2800.0, false, front, L.fog_rgb);
     light_weights(*colour_, *blob_, film_sensitivity_edge_, ref, 2700.0, true, rear, L.date_rgb);
     light_weights(*colour_, *blob_, film_sensitivity_edge_, ref, 4500.0, false, edge_t, L.edge_rgb);
+    // Fujifilm's red and green factory edge stripes: one layer each (green-
+    // sensitive for the green line, red-sensitive for the red), on every 135-
+    // gauge format (135, half, XPan, 135_full_67) for a Fujifilm negative's edge
+    // (`edge_stripes_135`).
+    if (fmt->perforated && edge_stripes_135(striped.k135, striped.stripes)) {
+        const double g_t[3] = {0.0, 1.0, 0.0}, r_t[3] = {1.0, 0.0, 0.0};
+        L.stripes = true;
+        light_weights(*colour_, *blob_, film_sensitivity_edge_, ref, 4500.0, false, g_t, L.stripe_g_rgb);
+        light_weights(*colour_, *blob_, film_sensitivity_edge_, ref, 4500.0, false, r_t, L.stripe_r_rgb);
+    }
 
     // --- the hole: the cmy that cancels this film's base (least squares) ----
     {
@@ -1482,7 +1503,9 @@ int dx_extract_for(const std::string& stock) {
     static const struct { const char* id; int dx; } kDx[] = {
         {"kodak_portra_400", 1277}, {"kodak_portra_800", 1278}, {"kodak_portra_800_push1", 1278},
         {"kodak_portra_800_push2", 1278}, {"kodak_portra_160", 1534}, {"kodak_gold_200", 1548},
-        {"kodak_ektar_100", 1307}, {"kodak_ultramax_400", 1313}, {"kodak_ektachrome_100", 382},
+        // Ektachrome / slide film: the L-9 transparency edge diagram has no DX bars;
+        // the negative diagram beside it does. No code is truer than Portra's bars.
+        {"kodak_ektar_100", 1307}, {"kodak_ultramax_400", 1313},
         {"fujifilm_c200", 1550}, {"fujifilm_xtra_400", 628}, {"fujifilm_pro_400h", 584},
         {"fujifilm_provia_100f", 557}, {"fujifilm_velvia_100", 523},
         // HP5 Plus: 109/9, from its cartridge code 017534 (the middle four
@@ -1986,19 +2009,35 @@ void imprint_groups(const OverscanLayout& L, const Params& params, double frame_
                 // band also carries the stock's code in the names' face,
                 // 5.5 mm into every other half frame ("S-400"); the half
                 // frames between carry a batch code ("H74") that is not
-                // drawn, since we have one strip and no rule for it. The red
-                // and green lines along that strip's perforations are its
-                // camera's, not the film's. Its bars and its arrow are dotted
-                // on the strip too; they are still drawn solid.
+                // drawn, since we have one strip and no rule for it. Its bars
+                // and its arrow are dotted on the strip too; they are still
+                // drawn solid. (The red and green stripes along both
+                // perforation rows are added below when `L.stripes` is set.)
                 // One cropped strip: its numbers are the two-dot face on both
                 // bands, closer set than the slides' ("10A" 2.7 mm long, a
                 // character every 0.9 mm), twelve rows 1.2 mm tall.
                 const std::string n = std::to_string(num) + (a_half ? "A" : "");
                 const double ps = 0.090;
                 dot_text(n, kFaceSmall, ps, kDotT, kDot, 4.0, s + (a_half ? 16.38 : 15.75), 1.60, &top.ops);
-                if (a_half && !o.edge_text.empty())
-                    dot_text(fit_dots(o.edge_text, 9.8, kFaceNames, kDotS, kDot, 4.0), kFaceNames, kDotS, kDotT, kDot, 4.0,
+                if (a_half && !o.edge_text.empty()) {
+                    // On 135 Fujifilm negatives the top band slot is 9.8 mm wide (~9 glyphs),
+                    // sized for the short stock code ("S-400", "PRO400H", "REALA"). If a host
+                    // passes a maker-prefixed name ("FUJI PRO400H", "FUJIFILM X-TRA 400") that
+                    // overflows the slot, drop the maker prefix first so fit_dots keeps the
+                    // model code instead of truncating down to just "FUJI" / "FUJIFILM".
+                    std::string tx = o.edge_text;
+                    if (dot_text(tx, kFaceNames, kDotS, 1.0, kDot, 4.0, 0, 0, nullptr) > 9.8) {
+                        for (const char* pfx : {"FUJIFILM ", "FUJI "}) {
+                            const size_t n = std::strlen(pfx);
+                            if (tx.size() > n && tx.compare(0, n, pfx) == 0) {
+                                tx = tx.substr(n);
+                                break;
+                            }
+                        }
+                    }
+                    dot_text(fit_dots(tx, 9.8, kFaceNames, kDotS, kDot, 4.0), kFaceNames, kDotS, kDotT, kDot, 4.0,
                              s + 5.5, 1.50, &top.ops);
+                }
                 dx_code(s, num, a_half, bot.ops);
                 dot_text(n, kFaceSmall, ps, kDotT, kDot, 4.0, s + (a_half ? 16.1 : 15.25), a_half ? W - 0.41 : W - 0.31,
                          &bot.ops);
@@ -2153,6 +2192,32 @@ void imprint_groups(const OverscanLayout& L, const Params& params, double frame_
         }
         out.push_back(top);
         out.push_back(bot);
+        if (L.stripes) {
+            // Fujifilm's edge stripes, on both edges in the perforation rows:
+            // a solid green line and a red one broken every half of 38 mm
+            // (one frame, 8 perforations), on the 19 mm grid the rest of the
+            // print keeps. The holes are punched through them.
+            Group green = group_for(L.stripe_g_rgb, e_edge, 0.022);
+            Group red = group_for(L.stripe_r_rgb, e_edge, 0.022);
+            for (int side = 0; side < 2; ++side) {
+                auto band_t = [&](double from_edge, double width, double& t0, double& t1) {
+                    const double c = side == 0 ? from_edge : W - from_edge;
+                    t0 = c - 0.5 * width; t1 = c + 0.5 * width;
+                };
+                double t0, t1;
+                band_t(kStripeG, kStripeGW, t0, t1);
+                green.ops.push_back(rect(s_min, t0, s_max, t1));
+                band_t(kStripeR, kStripeRW, t0, t1);
+                const int k_lo = int(std::floor((s_min - grid0) / kStripePeriod)) - 1;
+                const int k_hi = int(std::ceil((s_max - grid0) / kStripePeriod)) + 1;
+                for (int k = k_lo; k <= k_hi; ++k) {
+                    const double a = grid0 + k * kStripePeriod;
+                    red.ops.push_back(rect(a, t0, a + 0.5 * kStripePeriod, t1));
+                }
+            }
+            out.push_back(green);
+            out.push_back(red);
+        }
     } else if (L.valid) {
         // 120. Not sprocket-locked, so where the marks land relative to the
         // frame is the frame's draw. The print is the film's, at a fixed
