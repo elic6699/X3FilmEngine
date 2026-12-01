@@ -430,7 +430,8 @@ DecodeOptions decode_options(const Json& decode) {
      * 高光重建，实现在共享的 raw_decoder.cpp / headroom 路径）。Windows host
      * 的既有模式名是 headroom，这里做别名，避免外壳因 bad_request 退回
      * compatible16，把粉色环/紫红/偏蓝那套修复一起丢掉。 */
-    if (options.raw_mode == "float_opposed") options.raw_mode = "headroom";
+    const bool requested_float_opposed = options.raw_mode == "float_opposed";
+    if (requested_float_opposed) options.raw_mode = "headroom";
     if (options.raw_mode != "compatible16" && options.raw_mode != "headroom" &&
         options.raw_mode != "mono")
         throw HostError{"bad_request",
@@ -473,6 +474,11 @@ DecodeOptions decode_options(const Json& decode) {
             throw HostError{"unsupported", "decode." + kv.first + " is not supported by this host"};
         }
     }
+    /* float_opposed 的语义是「无界浮点 + opposed 高光重建」。Mac 外壳只送模式名、
+     * 不送 strength，Windows 这里必须补默认 1，否则别名只剩 headroom 而无重建，
+     * DSC04324 那类太阳/水面高光会重新出现粉红环。显式送 0 仍可关。 */
+    if (requested_float_opposed && !decode.has("highlight_reconstruct"))
+        options.highlight_reconstruct = 1.0;
     return options;
 }
 
