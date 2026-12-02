@@ -59,6 +59,35 @@ constexpr std::uint8_t channel_bit(const int channel) {
     return channel == 0 ? kMaskR : (channel == 1 ? kMaskG : kMaskB);
 }
 
+// 1px 镜面高光的品红残留：LibRaw 的 AHD 负抽头在亮点边缘会把 G 通道拉向暗
+// 邻居，三通道矩阵之后表现为水面波光/太阳边缘的紫红。原版修复在 main 分支
+// 6040408 的 CFA 域 demosaic 里（正抽头 + green lift），本项目走的是 LibRaw
+// demosaic -> 相机 RGB 域 opposed，那段修复没有覆盖到。这里在颜色矩阵之前的
+// 相机 RGB 域补同一件事：对接近饱和的像素把 G 温和拉向 R/B 中值，深度过曝
+// 再向中性收敛。参数与 6040408 保持一致（0.94..1.16 / 0.82 / 1.15..2.15）。
+inline void tame_magenta_glints(float ch[3], const std::array<float, 3>& clips) {
+    const float min_L = std::min({clips[0], clips[1], clips[2]});
+    const float max_ch = std::max({ch[0], ch[1], ch[2]});
+    if (!(max_ch > 0.94f * min_L)) return;
+
+    const float lift_lo = 0.94f * min_L;
+    const float lift_hi = 1.16f * min_L;
+    float t = std::min(1.0f, std::max(0.0f, (max_ch - lift_lo) / std::max(lift_hi - lift_lo, 1e-6f)));
+    const float over = t * t * (3.0f - 2.0f * t);
+    if (over > 0.0f) {
+        const float rb_mid = 0.5f * (ch[0] + ch[2]);
+        if (rb_mid > ch[1]) ch[1] += (0.82f * over) * (rb_mid - ch[1]);
+
+        float d = std::min(1.0f, std::max(0.0f, (max_ch - 1.15f * min_L) / std::max(min_L, 1e-6f)));
+        const float desat = d * d * (3.0f - 2.0f * d);
+        if (desat > 0.0f) {
+            const float luma = 0.40f * ch[0] + 0.45f * ch[1] + 0.15f * ch[2];
+            const float y_hi = 0.55f * max_ch + 0.45f * luma;
+            for (int c = 0; c < 3; ++c) ch[c] += desat * (y_hi - ch[c]);
+        }
+    }
+}
+
 // 直接从 LibRaw 的四通道 ushort 平面读（不展开 float 副本：100 MP 的 float
 // 平面就是 1.2 GB，而这里每像素只多一次乘法）。
 struct CameraPlane {
@@ -352,6 +381,15 @@ bool convert_camera_rgb_opposed(const std::uint16_t* camera, const std::size_t c
                             reconstructed[c] = pixel[c] + weight * (estimate - pixel[c]);
                         }
                     }
+                }
+                // opposed 只动进入渐入区的通道；1px 镜面高光的 G 是被 demosaic
+                // 负抽头压低的，未必进入渐入区。这里按 strength 混合 anti-magenta，
+                // 避免 strength 很小时修正过猛。
+                if (mix > 0.0f) {
+                    float tamed[3] = {reconstructed[0], reconstructed[1], reconstructed[2]};
+                    tame_magenta_glints(tamed, clips);
+                    for (int c = 0; c < 3; ++c)
+                        reconstructed[c] += mix * (tamed[c] - reconstructed[c]);
                 }
                 std::uint32_t ox = 0, oy = 0;
                 target_coord(flip, width, height, x, y, ox, oy);
