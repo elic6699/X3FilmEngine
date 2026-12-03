@@ -915,7 +915,13 @@ bool thumbnail(const fs::path& path, uint32_t long_edge, Rgba8& out, std::string
                            reinterpret_cast<const uint8_t*>(th.thumb) + size_t(w) * h * 3);
             }
         }
-        if (!rgb.empty()) {
+        /* 有些 DNG 只带厂商自己的小预览（Nikon COOLSCAN 扫描件是 256x95），
+         * 「有 embedded」不等于「embedded 够用」——放大到 long_edge 只会糊。
+         * 请求尺寸的 75% 以内仍照用（那次 shrink 是真缩小），再小就改走全图
+         * 解码。 */
+        const bool embedded_too_small =
+            !rgb.empty() && int64_t(std::max(w, h)) * 4 < int64_t(long_edge) * 3;
+        if (!rgb.empty() && !embedded_too_small) {
             source = "embedded";
             shrink_rgb(rgb, w, h, long_edge);
             std::vector<uint8_t> rgba(size_t(w) * h * 4);

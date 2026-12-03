@@ -13,6 +13,9 @@ struct RawDecodeTimings {
     double unpack_ms = 0.0;
     double process_ms = 0.0;
     double convert_ms = 0.0;
+    /* convert_ms 里 dcraw_make_mem_image() 那一段（16bit 中间位图的分配+拷贝），
+     * 单独记一份，方便判断「这个阶段还值不值得优化」。 */
+    double mem_image_ms = 0.0;
     double total_ms = 0.0;
 };
 

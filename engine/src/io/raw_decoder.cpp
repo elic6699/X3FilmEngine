@@ -7,6 +7,8 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <limits>
@@ -22,6 +24,44 @@ using Clock = std::chrono::steady_clock;
 
 double elapsed_ms(Clock::time_point start) {
     return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+}
+
+/* 16 bit 采样 → [0,1] 浮点的查表。直接写 `value / 65535.0` 会让每个元素做一次
+ * 双精度除法——42MP 三通道就是 1.26 亿次，是整个 float 阶段的主要耗时。
+ * 表项用**同一个表达式**预计算，所以结果与原写法逐位相同；65536 项 × 4 字节
+ * = 256 KB，常驻二级缓存。
+ * 函数内静态变量的初始化在 C++11 起是线程安全的，多线程首次并发调用也只会
+ * 算一遍。 */
+const float* unit16_table() {
+    static const std::vector<float> table = [] {
+        std::vector<float> t(65536);
+        for (int i = 0; i < 65536; ++i)
+            t[std::size_t(i)] = static_cast<float>(static_cast<double>(i) / 65535.0);
+        return t;
+    }();
+    return table.data();
+}
+
+/* 把 [0,count) 切成若干段并行执行，每段只碰自己那一段，因此结果与串行逐位
+ * 一致。数据量小或单核时直接串行，省掉线程启动开销。
+ * 回调必须不抛异常：抛了会在线程里 std::terminate，而这里只有纯内存搬运。 */
+template <typename Fn>
+void run_chunks(std::size_t count, const Fn& fn) {
+    const unsigned hw = std::thread::hardware_concurrency();
+    const unsigned threads = std::min<unsigned>(hw ? hw : 1, 8);
+    if (threads <= 1 || count < (std::size_t(1) << 20)) {
+        fn(std::size_t(0), count);
+        return;
+    }
+    std::vector<std::thread> pool;
+    const std::size_t chunk = (count + threads - 1) / threads;
+    for (unsigned t = 0; t < threads; ++t) {
+        const std::size_t begin = std::size_t(t) * chunk;
+        const std::size_t end = std::min<std::size_t>(count, begin + chunk);
+        if (begin >= end) break;
+        pool.emplace_back([&fn, begin, end] { fn(begin, end); });
+    }
+    for (auto& worker : pool) worker.join();
 }
 
 bool libraw_ok(int status, const char* stage, std::string& error) {
@@ -273,6 +313,66 @@ protected:
     }
 };
 
+// 连续色调（LinearRaw）DNG 的浮点出口。
+//
+// 三通道 LinearRaw（Lightroom 的 JPEG XL 无损导出一类）在 compatible16 下
+// 整条链是恒等的：gamma 1/1、bright 1、关闭 auto-bright、无翻转、无黑电平、
+// pre_mul 全 1。真正有运算的只剩 convert_to_rgb_loop 里的 3×3 相机矩阵。
+// 原流程把这个结果写回 image[] 的 16 bit，宿主导出时再整幅读出来换成浮点，
+// 多出一趟 336 MB 写 + 336 MB 读（42MP 实测约 90 ms）。这里在矩阵循环里
+// 直接写成浮点：先把矩阵结果按 CLIP 截成 16 bit 的整数，再查同一张
+// 1/65535 表——与「写回 16 bit 后整幅转换」逐位相同。
+//
+// 条件不满足时原样交给基类，后面的 mem_image / 整幅转换照旧走。
+class DirectCompatLibRaw final : public LibRaw {
+public:
+    DirectCompatLibRaw() : LibRaw(LIBRAW_OPTIONS_NO_DATAERR_CALLBACK) {}
+
+    std::vector<float> converted;
+    std::uint32_t converted_width = 0, converted_height = 0;
+    double conversion_ms = 0.0;
+    bool conversion_finished = false;
+
+protected:
+    void convert_to_rgb_loop(float out_cam[3][4]) override {
+        const auto& sizes = imgdata.sizes;
+        const auto& params = imgdata.params;
+        const bool identity =
+            !libraw_internal_data.internal_output_params.raw_color &&
+            imgdata.idata.colors == 3 && imgdata.image != nullptr && sizes.flip == 0 &&
+            params.gamm[0] == 1.0 && params.gamm[1] == 1.0 && params.bright == 1.0f &&
+            params.no_auto_bright != 0 && std::getenv("SPK_RAW_NO_DIRECT") == nullptr;
+        if (!identity) {
+            LibRaw::convert_to_rgb_loop(out_cam);
+            return;
+        }
+        const auto start = Clock::now();
+        const std::size_t pixels = std::size_t(sizes.width) * sizes.height;
+        converted_width = sizes.width;
+        converted_height = sizes.height;
+        converted.resize(pixels * 3);
+        const ushort* src = imgdata.image[0];
+        float* dst = converted.data();
+        const float* lut = unit16_table();
+        const float m00 = out_cam[0][0], m01 = out_cam[0][1], m02 = out_cam[0][2];
+        const float m10 = out_cam[1][0], m11 = out_cam[1][1], m12 = out_cam[1][2];
+        const float m20 = out_cam[2][0], m21 = out_cam[2][1], m22 = out_cam[2][2];
+        run_chunks(pixels, [=](std::size_t begin, std::size_t end) {
+            for (std::size_t n = begin; n < end; ++n) {
+                const ushort* p = src + n * 4;
+                const int r = int(m00 * p[0] + m01 * p[1] + m02 * p[2]);
+                const int g = int(m10 * p[0] + m11 * p[1] + m12 * p[2]);
+                const int b = int(m20 * p[0] + m21 * p[1] + m22 * p[2]);
+                dst[n * 3 + 0] = lut[std::clamp(r, 0, 65535)];
+                dst[n * 3 + 1] = lut[std::clamp(g, 0, 65535)];
+                dst[n * 3 + 2] = lut[std::clamp(b, 0, 65535)];
+            }
+        });
+        conversion_ms = elapsed_ms(start);
+        conversion_finished = true;
+    }
+};
+
 }  // namespace
 
 bool decode_raw_compatible(const std::filesystem::path& source,
@@ -298,12 +398,15 @@ bool decode_raw_compatible(const std::filesystem::path& source, const std::array
         // LibRaw carries substantial metadata; keep it off the Windows stack.
         std::unique_ptr<LibRaw> raw;
         ReconstructCompatLibRaw* reconstruct = nullptr;
+        DirectCompatLibRaw* direct = nullptr;
         if (highlight_reconstruct > 0.0) {
             auto owned = std::make_unique<ReconstructCompatLibRaw>(highlight_reconstruct);
             reconstruct = owned.get();
             raw = std::move(owned);
         } else {
-            raw = std::make_unique<LibRaw>(LIBRAW_OPTIONS_NO_DATAERR_CALLBACK);
+            auto owned = std::make_unique<DirectCompatLibRaw>();
+            direct = owned.get();
+            raw = std::move(owned);
         }
         configure_compatible(raw->imgdata.params);
         if (user_mul) {
@@ -326,6 +429,23 @@ bool decode_raw_compatible(const std::filesystem::path& source, const std::array
         const int open_status = raw->open_file(source.c_str());
         decoded.timings.open_ms = elapsed_ms(start);
         if (!libraw_ok(open_status, "RAW open", error)) return false;
+        /* 三通路线性 DNG（LinearRaw：扫描件、拼接全景、以及 Lightroom 导出的
+         * 线性 TIFF-DNG）通常不带 AsShotNeutral——这类图不存在“相机白平衡”
+         * 这回事。LibRaw 会留下全零 cam_mul，scale_colors() 随后报
+         * BAD_CAMERA_WB 让整条链中断。按等权 1 处理：不改变像素比例，色彩矩阵
+         * 照常作用，与扫描仪/拼接软件已经烘进去的平衡一致。 */
+        if (!raw->imgdata.idata.filters && raw->imgdata.idata.colors == 3) {
+            auto& cam_mul = raw->imgdata.color.cam_mul;
+            /* 必须三个通道都有效才算「有 WB」。只写了一半的 DNG（这份 pano 是
+             * 0,1,0,0）如果只补缺失通道，等于把 R/B 乘 0，整幅变黑。 */
+            const bool has_wb =
+                std::isfinite(cam_mul[0]) && cam_mul[0] > 0.00001f &&
+                std::isfinite(cam_mul[1]) && cam_mul[1] > 0.00001f &&
+                std::isfinite(cam_mul[2]) && cam_mul[2] > 0.00001f;
+            if (!has_wb) {
+                for (unsigned c = 0; c < 4; ++c) cam_mul[c] = 1.0f;
+            }
+        }
         if (!supported_compression(*raw, error)) return false;
 
         start = Clock::now();
@@ -395,62 +515,108 @@ bool decode_raw_compatible(const std::filesystem::path& source, const std::array
             return true;
         }
 
-        // This also performs LibRaw's final orientation and identity gamma
-        // lookup. Reading imgdata.image directly would omit those semantics.
+        /* 连续色调 DNG：convert_to_rgb_loop 已经在矩阵那一步直出浮点了
+         * （见 DirectCompatLibRaw），后面整幅的 16 bit 位图和逐元素转换都不
+         * 再需要。这条分支命中时 image[] 里留的是矩阵之前的值，不能再读。 */
+        if (direct && direct->conversion_finished) {
+            decoded.width = direct->converted_width;
+            decoded.height = direct->converted_height;
+            decoded.rgb = std::move(direct->converted);
+            decoded.timings.mem_image_ms = 0.0;
+            decoded.timings.convert_ms = direct->conversion_ms;
+            decoded.timings.total_ms = elapsed_ms(total_start);
+            if (const char* t = std::getenv("SPK_TIMING"); t && *t && *t != '0')
+                std::fprintf(stderr,
+                             "spektralab-host info: raw compat direct matrix+float=%.0fms "
+                             "(%ux%u)\n",
+                             direct->conversion_ms, decoded.width, decoded.height);
+            out = std::move(decoded);
+            return true;
+        }
+
+        /* dcraw_make_mem_image() 的 16bit 位图只为两件事存在：翻转，以及输出
+         * 曲线查表。当曲线是恒等映射（gamm 1/1、bright 1、关闭 auto-bright）
+         * 且 sizes.flip == 0 时，它逐元素做的就是 curve[x] → x（curves.cpp 的
+         * gamma_curve 在 mode=2、imax=65536 下对 gamm 1/1 精确给出 curve[i]==i），
+         * 于是整段 251 MB 中间位图可以省掉，直接从 imgdata.image 并行走一遍
+         * 写成 float：省一次分配、一次 251 MB 写、一次 251 MB 读和一次
+         * 502 MB 清零。42MP 实测这一段 ~840 ms → ~150 ms。 */
+        const auto& sizes = raw->imgdata.sizes;
+        const auto& params = raw->imgdata.params;
+        /* SPK_RAW_NO_DIRECT=1 强制走 dcraw_make_mem_image()：只用于 A/B 对照
+         * 这条快路径的实际收益（现场诊断/回归用，正常不该打开）。 */
+        const bool direct_float =
+            std::getenv("SPK_RAW_NO_DIRECT") == nullptr &&
+            raw->imgdata.idata.colors == 3 && raw->imgdata.image && sizes.flip == 0 &&
+            params.gamm[0] == 1.0 && params.gamm[1] == 1.0 && params.bright == 1.0f &&
+            params.no_auto_bright != 0;
+
         start = Clock::now();
-        int image_status = LIBRAW_SUCCESS;
-        using ImagePtr = std::unique_ptr<libraw_processed_image_t,
-                                         decltype(&LibRaw::dcraw_clear_mem)>;
-        ImagePtr image(raw->dcraw_make_mem_image(&image_status), &LibRaw::dcraw_clear_mem);
-        if (!libraw_ok(image_status, "RAW output", error)) return false;
-        if (!image || image->type != LIBRAW_IMAGE_BITMAP || image->bits != 16 ||
-            image->colors != 3 || image->width == 0 || image->height == 0) {
-            error = "RAW output: expected a non-empty 16-bit three-channel bitmap";
-            return false;
-        }
-        const std::uint64_t samples = std::uint64_t(image->width) * image->height * 3;
-        if (samples > std::numeric_limits<std::size_t>::max() / sizeof(float) ||
-            samples * sizeof(std::uint16_t) != image->data_size) {
-            error = "RAW output: inconsistent image byte count or unsupported dimensions";
-            return false;
-        }
-        decoded.width = image->width;
-        decoded.height = image->height;
-        decoded.rgb.resize(static_cast<std::size_t>(samples));
-        /* 42MP 全幅 = 1.27 亿次 uint16→float，单线程约 0.7 s，纯内存带宽活。
-         * 按元素区间切块并行，每块只写自己那一段，结果与串行逐位一致。 */
-        const unsigned hw = std::thread::hardware_concurrency();
-        const unsigned threads = std::min<unsigned>(hw ? hw : 1, 8);
-        if (threads > 1 && samples > (std::size_t(1) << 20)) {
-            std::vector<std::thread> pool;
-            const std::size_t chunk = (samples + threads - 1) / threads;
-            const unsigned char* bytes = image->data;
-            for (unsigned t = 0; t < threads; ++t) {
-                const std::size_t b = std::size_t(t) * chunk;
-                const std::size_t e = std::min<std::size_t>(samples, b + chunk);
-                if (b >= e) break;
-                pool.emplace_back([&decoded, bytes, b, e] {
-                    for (std::size_t i = b; i < e; ++i) {
-                        std::uint16_t value;
-                        // LibRaw returns native-endian 16-bit samples. memcpy avoids
-                        // imposing alignment or aliasing assumptions on its byte array.
-                        std::memcpy(&value, bytes + i * sizeof(value), sizeof(value));
-                        decoded.rgb[i] = static_cast<float>(static_cast<double>(value) / 65535.0);
-                    }
-                });
-            }
-            for (auto& th : pool) th.join();
+        double mem_image_ms = 0.0;
+        if (direct_float) {
+            const std::size_t pixels = std::size_t(sizes.width) * sizes.height;
+            decoded.width = sizes.width;
+            decoded.height = sizes.height;
+            decoded.rgb.resize(pixels * 3);
+            const ushort (*src)[4] = raw->imgdata.image;
+            float* dst = decoded.rgb.data();
+            const float* lut = unit16_table();
+            run_chunks(pixels, [src, dst, lut](std::size_t begin, std::size_t end) {
+                for (std::size_t i = begin; i < end; ++i) {
+                    for (unsigned c = 0; c < 3; ++c) dst[i * 3 + c] = lut[src[i][c]];
+                }
+            });
         } else {
-            for (std::size_t i = 0; i < decoded.rgb.size(); ++i) {
-                std::uint16_t value;
-                // LibRaw returns native-endian 16-bit samples. memcpy avoids
-                // imposing alignment or aliasing assumptions on its byte array.
-                std::memcpy(&value, image->data + i * sizeof(value), sizeof(value));
-                decoded.rgb[i] = static_cast<float>(static_cast<double>(value) / 65535.0);
+            // This also performs LibRaw's final orientation and identity gamma
+            // lookup. Reading imgdata.image directly would omit those semantics.
+            int image_status = LIBRAW_SUCCESS;
+            using ImagePtr = std::unique_ptr<libraw_processed_image_t,
+                                             decltype(&LibRaw::dcraw_clear_mem)>;
+            ImagePtr image(raw->dcraw_make_mem_image(&image_status), &LibRaw::dcraw_clear_mem);
+            mem_image_ms = elapsed_ms(start);
+            if (!libraw_ok(image_status, "RAW output", error)) return false;
+            if (!image || image->type != LIBRAW_IMAGE_BITMAP || image->bits != 16 ||
+                image->colors != 3 || image->width == 0 || image->height == 0) {
+                error = "RAW output: expected a non-empty 16-bit three-channel bitmap";
+                return false;
             }
+            const std::uint64_t samples = std::uint64_t(image->width) * image->height * 3;
+            if (samples > std::numeric_limits<std::size_t>::max() / sizeof(float) ||
+                samples * sizeof(std::uint16_t) != image->data_size) {
+                error = "RAW output: inconsistent image byte count or unsupported dimensions";
+                return false;
+            }
+            decoded.width = image->width;
+            decoded.height = image->height;
+            decoded.rgb.resize(static_cast<std::size_t>(samples));
+            const unsigned char* bytes = image->data;
+            float* dst = decoded.rgb.data();
+            const float* lut = unit16_table();
+            run_chunks(static_cast<std::size_t>(samples),
+                       [bytes, dst, lut](std::size_t begin, std::size_t end) {
+                           for (std::size_t i = begin; i < end; ++i) {
+                               std::uint16_t value;
+                               // LibRaw returns native-endian 16-bit samples. memcpy avoids
+                               // imposing alignment or aliasing assumptions on its byte array.
+                               std::memcpy(&value, bytes + i * sizeof(value), sizeof(value));
+                               dst[i] = lut[value];
+                           }
+                       });
         }
+        decoded.timings.mem_image_ms = mem_image_ms;
         decoded.timings.convert_ms = elapsed_ms(start);
         decoded.timings.total_ms = elapsed_ms(total_start);
+        if (const char* t = std::getenv("SPK_TIMING"); t && *t && *t != '0')
+            std::fprintf(stderr,
+                         "spektralab-host info: raw compat mem_image=%.0fms "
+                         "float=%.0fms (%s, flip=%d colors=%d gamm=%.2f/%.2f bright=%.2f "
+                         "no_auto_bright=%d)\n",
+                         mem_image_ms, decoded.timings.convert_ms,
+                         direct_float ? "direct from imgdata.image"
+                                      : "via dcraw_make_mem_image",
+                         int(sizes.flip), int(raw->imgdata.idata.colors),
+                         params.gamm[0], params.gamm[1], double(params.bright),
+                         int(params.no_auto_bright));
         out = std::move(decoded);
         return true;
     } catch (const std::exception& exception) {
@@ -610,6 +776,23 @@ bool decode_raw_headroom(const std::filesystem::path& source,
         const int open_status = raw->open_file(source.c_str());
         decoded.timings.open_ms = elapsed_ms(start);
         if (!libraw_ok(open_status, "RAW open", error)) return false;
+        /* 三通路线性 DNG（LinearRaw：扫描件、拼接全景、以及 Lightroom 导出的
+         * 线性 TIFF-DNG）通常不带 AsShotNeutral——这类图不存在“相机白平衡”
+         * 这回事。LibRaw 会留下全零 cam_mul，scale_colors() 随后报
+         * BAD_CAMERA_WB 让整条链中断。按等权 1 处理：不改变像素比例，色彩矩阵
+         * 照常作用，与扫描仪/拼接软件已经烘进去的平衡一致。 */
+        if (!raw->imgdata.idata.filters && raw->imgdata.idata.colors == 3) {
+            auto& cam_mul = raw->imgdata.color.cam_mul;
+            /* 必须三个通道都有效才算「有 WB」。只写了一半的 DNG（这份 pano 是
+             * 0,1,0,0）如果只补缺失通道，等于把 R/B 乘 0，整幅变黑。 */
+            const bool has_wb =
+                std::isfinite(cam_mul[0]) && cam_mul[0] > 0.00001f &&
+                std::isfinite(cam_mul[1]) && cam_mul[1] > 0.00001f &&
+                std::isfinite(cam_mul[2]) && cam_mul[2] > 0.00001f;
+            if (!has_wb) {
+                for (unsigned c = 0; c < 4; ++c) cam_mul[c] = 1.0f;
+            }
+        }
         if (!supported_compression(*raw, error)) return false;
 
         start = Clock::now();
