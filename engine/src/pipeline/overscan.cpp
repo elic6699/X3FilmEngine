@@ -254,7 +254,7 @@ constexpr EdgeLook kEdgeLooks[] = {
     {"kodak_ektachrome_100",  Edge135::Kodak, Edge120::Kodak, {1.0, 0.62, 0.70}, 5.7, false, ""},
     // C200 (Fujicolor 200 since Kodak makes it): Kodak's layout and DX (it
     // reads back as Gold 200's part 1), in a regular weight; the 135 reference.
-    {"fujifilm_c200",         Edge135::Kodak, Edge120::Kodak, {1.0, 0.33, 0.27}, 5.3, true, ""},
+    {"fujifilm_c200",         Edge135::Kodak, Edge120::Fuji, {1.0, 0.33, 0.27}, 5.3, true, ""},
     // X-Tra 400: the 135 reference. Never made in 120.
     {"fujifilm_xtra_400",     Edge135::FujiNeg, Edge120::Fuji, {1.0, 0.72, 0.40}, 5.3, false, ""},
     // Pro 400H: the 120 reference (6x7). **No 135 reference**: its 135 edge
@@ -1763,7 +1763,61 @@ constexpr DotFace kFaceNames = {7, 9, 9, names_glyph};
 constexpr DotFace kFaceNumbers = {12, 16, 14, numbers_glyph};
 constexpr DotFace kFaceSmall = {8, 12, 10, small_numbers_glyph};
 constexpr DotFace kFaceTiny = {3, 5, 4, tiny_glyph};
-constexpr DotFace kFace57 = {5, 7, 6, matrix57_glyph};
+[[maybe_unused]] constexpr DotFace kFace57 = {5, 7, 6, matrix57_glyph};
+
+// Fujifilm 120 (aligned with 4x5 SheetFilmBorder 7x9 + bold maker mark):
+// flush-left D, plain parallel-bar III/II, and 2-dot-wide vertical stems for FUJI/FUJIFILM.
+const char* const* fuji120_glyph(const std::string& text, size_t& i) {
+    static const char* const kRoman3[9] = {
+        "#..#..#", "#..#..#", "#..#..#", "#..#..#", "#..#..#",
+        "#..#..#", "#..#..#", "#..#..#", "#..#..#"};
+    static const char* const kRoman2[9] = {
+        ".#...#.", ".#...#.", ".#...#.", ".#...#.", ".#...#.",
+        ".#...#.", ".#...#.", ".#...#.", ".#...#."};
+    static const char* const kFlushD[9] = {
+        "#####..", "#....#.", "#.....#", "#.....#", "#.....#",
+        "#.....#", "#.....#", "#....#.", "#####.."};
+    if (text.compare(i, 3, "III") == 0 && (i + 3 == text.size() || text[i + 3] == ' ') && i > 0 &&
+        text[i - 1] != ' ' && text[i - 1] != 'I') {
+        i += 3;
+        return kRoman3;
+    }
+    if (text.compare(i, 2, "II") == 0 && (i + 2 == text.size() || text[i + 2] == ' ') && i > 0 &&
+        text[i - 1] != 'I') {
+        i += 2;
+        return kRoman2;
+    }
+    const char ch = text[i];
+    if (ch == 'D' || ch == 'd') {
+        ++i;
+        return kFlushD;
+    }
+    return names_glyph(text, i);
+}
+
+const char* const* fuji120_bold_glyph(const std::string& text, size_t& i) {
+    struct G { char c; const char* r[9]; };
+    static const G kBold[] = {
+        {'F', {"#######", "##.....", "##.....", "##.....", "######.", "##.....", "##.....", "##.....", "##....."}},
+        {'U', {"##...##", "##...##", "##...##", "##...##", "##...##", "##...##", "##...##", ".##.##.", "..###.."}},
+        {'J', {".....##", ".....##", ".....##", ".....##", ".....##", ".....##", "##...##", ".##.##.", "..###.."}},
+        {'I', {"..##...", "..##...", "..##...", "..##...", "..##...", "..##...", "..##...", "..##...", "..##..."}},
+        {'L', {"##.....", "##.....", "##.....", "##.....", "##.....", "##.....", "##.....", "##.....", "#######"}},
+        {'M', {"##...##", "###.###", "#######", "##.#.##", "##...##", "##...##", "##...##", "##...##", "##...##"}},
+    };
+    const char ch = text[i];
+    const char up = (ch >= 'a' && ch <= 'z') ? char(ch - 'a' + 'A') : ch;
+    for (const G& g : kBold) {
+        if (g.c == up) {
+            ++i;
+            return g.r;
+        }
+    }
+    return fuji120_glyph(text, i);
+}
+
+constexpr DotFace kFaceFuji120 = {7, 9, 9, fuji120_glyph};
+constexpr DotFace kFaceFuji120Bold = {7, 9, 9, fuji120_bold_glyph};
 
 // One dot of the print: a disc `d` mm across at (s, t).
 void dot(double s, double t, double d, std::vector<Op>* out) {
@@ -2251,13 +2305,13 @@ void imprint_groups(const OverscanLayout& L, const Params& params, double frame_
                 const size_t rest = name.find_first_not_of(' ', sp);
                 name = rest == std::string::npos ? std::string() : name.substr(rest);
             }
-            // The 120 print's dots are larger and further apart than the 135
-            // one's: a character every 0.967 mm (six dots of 0.161) and seven
-            // rows 1.05 mm tall (0.148 apart). The code after the name
-            // ("EFCDCD") is on the 135 grid: 0.74 mm tall, a character every 0.69.
-            const double P = 41.1, ps = 0.161, pt = 0.148, d120 = 0.15, dcode = 0.114;
-            auto big = [&](const std::string& tx, double s0, double base, std::vector<Op>* out_ops) {
-                return dot_text(tx, kFace57, ps, pt, d120, 4.0, s0, base, out_ops);
+            // The 120 print uses the 7x9 Fujifilm face (~1.05 mm tall, 1.12 mm
+            // character pitch), with 2-dot-wide vertical stems for the maker mark.
+            const double P = 41.1, ps120 = 1.12 / 9.0, pt120 = 1.05 / 9.0, d120 = 0.114, dcode = 0.105;
+            const double ps_tack = 0.161, pt_tack = 0.148, d_tack = 0.15;
+            auto big = [&](const std::string& tx, double s0, double base, std::vector<Op>* out_ops,
+                           bool bold = false) {
+                return dot_text(tx, bold ? kFaceFuji120Bold : kFaceFuji120, ps120, pt120, d120, 4.0, s0, base, out_ops);
             };
             const double roll = rf.uni(0.0, 2.0 * P);
             int n0 = 1 + int(rf.uni(0.0, 14.0));
@@ -2272,9 +2326,10 @@ void imprint_groups(const OverscanLayout& L, const Params& params, double frame_
                 const int n = n0 + j;
                 char lotbuf[8];
                 std::snprintf(lotbuf, sizeof lotbuf, "%03d", lot);
-                const std::string before = (n % 2 == 0) ? maker : std::string(lotbuf);
-                const double wb = before.empty() ? 0.0 : big(before, 0, 0, nullptr);
-                if (!before.empty()) big(before, sn - 3.7 - wb, tb, &top.ops);
+                const bool is_maker = (n % 2 == 0);
+                const std::string before = is_maker ? maker : std::string(lotbuf);
+                const double wb = before.empty() ? 0.0 : big(before, 0, 0, nullptr, is_maker);
+                if (!before.empty()) big(before, sn - 3.7 - wb, tb, &top.ops, is_maker);
                 if (n < 1) continue;
                 const std::string ns = std::to_string(n);
                 const double wn = big(ns, sn, tb, &top.ops);
@@ -2286,7 +2341,8 @@ void imprint_groups(const OverscanLayout& L, const Params& params, double frame_
                 static const char* const kTack[7] = {"..........###", "......#######", "...##########", "#############",
                                                      "...##########", "......#######", "..........###"};
                 const double a = sn + wn + 1.45;
-                dot_rows(kTack, 7, 13, a + 0.5 * d120, tb - 0.5 * d120 - 6 * pt, ps, pt, d120, &top.ops);
+                dot_rows(kTack, 7, 13, a + 0.5 * d_tack, tb - 0.5 * d_tack - 6 * pt_tack, ps_tack, pt_tack, d_tack,
+                         &top.ops);
                 if (!name.empty()) {
                     const bool has_code = look.code[0] != 0;
                     const double s0 = a + 4.95;
@@ -2294,7 +2350,7 @@ void imprint_groups(const OverscanLayout& L, const Params& params, double frame_
                     const double slot = has_code ? 12.0 : P - 3.7 - 4.5 - (s0 - sn) - 1.0;
                     while (!tx.empty() && big(tx, 0, 0, nullptr) > slot) tx.pop_back();
                     big(tx, s0, tb, &top.ops);
-                    if (has_code) dot_text(look.code, kFace57, kDotS, kDotT, dcode, 4.0, s0 + 13.2, tb, &top.ops);
+                    if (has_code) dot_text(look.code, kFaceFuji120, kDotS, kDotT, dcode, 4.0, s0 + 13.2, tb, &top.ops);
                 }
             }
         } else if (look.k120 == Edge120::CineStill) {
