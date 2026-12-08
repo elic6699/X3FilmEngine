@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -119,6 +120,87 @@ std::string fmt_float(float v)
     return b;
 }
 
+std::string strip_spaces(const std::string& s)
+{
+    std::string out;
+    out.reserve(s.size());
+    for (unsigned char ch : s)
+        if (!std::isspace(ch)) out += char(ch);
+    return out;
+}
+
+std::string ascii_lower(std::string s)
+{
+    for (char& c : s)
+        if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
+    return s;
+}
+
+/* 机身查找：先 (maker, model)，再只按 model；EXIF 写 "GFX 100RF"、库里写
+ * "GFX100RF" 这类空格差异去掉空白再试一次，最后才走 LF_SEARCH_LOOSE。
+ * 各家 EXIF 的 maker 写法与数据库也不总一致（Fujifilm vs FUJIFILM）。 */
+const lfCamera** find_cameras(const std::string& make, const std::string& model)
+{
+    const char* mk = make.empty() ? nullptr : make.c_str();
+    const lfCamera** cams = g_db.db->FindCameras(mk, model.c_str());
+    if (!cams || !cams[0]) {
+        if (cams) lf_free(cams);
+        cams = g_db.db->FindCameras(nullptr, model.c_str());
+    }
+    const std::string compact = strip_spaces(model);
+    if ((!cams || !cams[0]) && !compact.empty() && compact != model) {
+        if (cams) lf_free(cams);
+        cams = g_db.db->FindCameras(mk, compact.c_str());
+        if (!cams || !cams[0]) {
+            if (cams) lf_free(cams);
+            cams = g_db.db->FindCameras(nullptr, compact.c_str());
+        }
+    }
+    if (!cams || !cams[0]) {
+        if (cams) lf_free(cams);
+        cams = g_db.db->FindCamerasExt(mk, model.c_str(), LF_SEARCH_LOOSE);
+    }
+    return cams;
+}
+
+/* 固定镜头机身（GFX100RF / X100 / GR / Q 等）在库里有一条绑定在机身卡口上的
+ * 内置镜头（型号常是 "<机身> & compatibles (Standard)" 或 "fixed lens"），而
+ * EXIF 的 LensModel 要么为空，要么不是库里的型号。只有卡口下确实只有一支镜头，
+ * 或少数几支里带 Standard/fixed-lens 标记时才取它；可换镜头机身（例如 GFX100
+ * II 的 Fujifilm G 卡口在库里只有 8 支定焦）绝不猜，免得把 Tamron/Sigma 等
+ * 没有档案的镜头误套成原厂镜头。 */
+const lfLens* find_fixed_lens(const lfCamera* cam, const lfLens*** out_list)
+{
+    *out_list = nullptr;
+    if (!cam) return nullptr;
+    const lfLens** list = g_db.db->FindLenses(cam, nullptr, nullptr, 0);
+    if (!list || !list[0]) {
+        if (list) lf_free(list);
+        return nullptr;
+    }
+    int count = 0;
+    while (list[count]) ++count;
+    if (count == 1) {
+        *out_list = list;
+        return list[0];
+    }
+    if (count <= 8) {
+        for (int i = 0; i < count; ++i) {
+            const lfLens* c = list[i];
+            const char* loc = lf_mlstr_get(c->Model);
+            const std::string raw = ascii_lower(c->Model ? c->Model : "");
+            const std::string loc_n = ascii_lower(loc ? loc : "");
+            if (loc_n == "fixed lens" ||
+                raw.find("(standard)") != std::string::npos) {
+                *out_list = list;
+                return c;
+            }
+        }
+    }
+    lf_free(list);
+    return nullptr;
+}
+
 }  // namespace
 
 bool lensfun_database_available(const fs::path& resources)
@@ -147,13 +229,12 @@ bool apply_lensfun(FloatImage& frame, const Metadata& meta,
         out.reason = "lensfun database not found under resources/lensfun";
         return finish(true);
     }
-    if (meta.model.empty() || meta.lens.empty()) {
-        out.reason = "missing camera model or lens name in EXIF";
+    if (meta.model.empty()) {
+        out.reason = "missing camera model in EXIF";
         return finish(true);
     }
 
-    const lfCamera** cams = g_db.db->FindCameras(
-        meta.make.empty() ? nullptr : meta.make.c_str(), meta.model.c_str());
+    const lfCamera** cams = find_cameras(meta.make, meta.model);
     const lfCamera* cam = (cams && cams[0]) ? cams[0] : nullptr;
     float crop = cam ? cam->CropFactor : 1.0f;
     if (crop <= 0.0f) crop = 1.0f;
@@ -162,26 +243,58 @@ bool apply_lensfun(FloatImage& frame, const Metadata& meta,
                      std::string(cam->Model ? cam->Model : "");
     }
 
-    /* Prefer a mount-aware search (uses the camera's crop/mount), then fall
-       back to a loose model-only match -- third-party lenses often carry a
-       maker string that differs from the EXIF one. */
-    const lfLens** lenses = g_db.db->FindLenses(
-        cam, meta.make.empty() ? nullptr : meta.make.c_str(),
-        meta.lens.c_str(), LF_SEARCH_LOOSE);
-    if (!lenses || !lenses[0]) {
-        if (lenses) lf_free(lenses);
-        lfLens pattern;
-        pattern.SetModel(meta.lens.c_str());
-        lenses = g_db.db->FindLenses(&pattern, LF_SEARCH_LOOSE);
-    }
-    if (!lenses || !lenses[0]) {
-        out.reason = "no lensfun profile for this camera/lens";
-        if (lenses) lf_free(lenses);
+    const bool lens_named = !meta.lens.empty();
+    if (!lens_named && !cam) {
+        out.reason = "missing camera model or lens name in EXIF";
         if (cams) lf_free(cams);
         return finish(true);
     }
 
-    const lfLens* lens = lenses[0];
+    const lfLens** lenses = nullptr;
+    const lfLens* lens = nullptr;
+    /* 1) Interchangeable lens, same order as macOS x3l_lens.cpp:
+     *    (a) strict word match with camera maker (native lenses)
+     *    (b) strict word match with any maker (Sigma/Tamron/Zeiss on E/Z/RF)
+     *    (c) loose match, still restricted to the camera's mount + maker.
+     *    If the body itself is unknown, only allow a strict lens-name match.
+     *    A mount-less loose search is never allowed: it matched a Hasselblad
+     *    XCD 55mm to some other mount's 55mm lens and applied a wrong profile. */
+    if (lens_named) {
+        const char* mk = meta.make.empty() ? nullptr : meta.make.c_str();
+        if (cam) {
+            lenses = g_db.db->FindLenses(cam, mk, meta.lens.c_str(), 0);
+            if (!lenses || !lenses[0]) {
+                if (lenses) lf_free(lenses);
+                lenses = g_db.db->FindLenses(cam, nullptr, meta.lens.c_str(), 0);
+            }
+            if (!lenses || !lenses[0]) {
+                if (lenses) lf_free(lenses);
+                lenses = g_db.db->FindLenses(cam, mk, meta.lens.c_str(),
+                                             LF_SEARCH_LOOSE);
+            }
+        } else {
+            lenses = g_db.db->FindLenses(nullptr, nullptr, meta.lens.c_str(), 0);
+        }
+        if (lenses && lenses[0]) {
+            lens = lenses[0];
+        } else if (lenses) {
+            lf_free(lenses);
+            lenses = nullptr;
+        }
+    }
+    /* 2) Fixed-lens compact (GFX100RF, X100, GR, Q...): EXIF often has no
+       LensModel or a name that is not in the database. Fall back to the
+       camera's built-in lens. */
+    if (!lens && cam) {
+        lens = find_fixed_lens(cam, &lenses);
+    }
+    if (!lens) {
+        out.reason = lens_named ? "no lensfun profile for this camera/lens"
+                                : "no lensfun profile for this camera";
+        if (lenses) lf_free(lenses);
+        if (cams) lf_free(cams);
+        return finish(true);
+    }
     out.supported = true;
     out.lens = std::string(lens->Maker ? lens->Maker : "") + " " +
                std::string(lens->Model ? lens->Model : "");
