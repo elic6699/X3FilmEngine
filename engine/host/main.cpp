@@ -192,6 +192,59 @@ bool write_posix_shm(const std::string& name, const void* data, size_t bytes) {
 }
 #endif
 
+// RAII helper for reading a request's large pixel buffer from POSIX shared memory
+// (`in_shm` param) with transparent fallback to the framed pipe `q.payload`.
+struct ShmReadMapping {
+    void* ptr = nullptr;
+    size_t size = 0;
+    const uint8_t* data = nullptr;
+    ShmReadMapping() = default;
+    ShmReadMapping(const ShmReadMapping&) = delete;
+    ShmReadMapping& operator=(const ShmReadMapping&) = delete;
+    ~ShmReadMapping() {
+#ifndef _WIN32
+        if (ptr && size) munmap(ptr, size);
+#endif
+    }
+    const uint8_t* resolve(const Request& q, size_t expect, const char* method_name,
+                           const char* payload_err = nullptr) {
+        const std::string in_shm = (q.params.has("in_shm") && q.params.at("in_shm").is_string())
+                                       ? q.params.at("in_shm").as_string()
+                                       : std::string();
+        if (!in_shm.empty()) {
+#ifndef _WIN32
+            int fd = shm_open(in_shm.c_str(), O_RDONLY, 0);
+            if (fd < 0)
+                throw HostError{"io_error", std::string(method_name) + ": shm_open failed for " + in_shm};
+            struct stat st{};
+            if (fstat(fd, &st) != 0 || size_t(st.st_size) < expect) {
+                close(fd);
+                throw HostError{"bad_request", std::string(method_name) + ": in_shm too small"};
+            }
+            size = size_t(st.st_size);
+            void* m = mmap(nullptr, size, PROT_READ, MAP_SHARED, fd, 0);
+            close(fd);
+            if (m == MAP_FAILED) {
+                size = 0;
+                throw HostError{"io_error", std::string(method_name) + ": mmap failed"};
+            }
+            ptr = m;
+            data = static_cast<const uint8_t*>(ptr);
+            return data;
+#else
+            throw HostError{"unsupported", std::string(method_name) + ": in_shm unsupported on Windows"};
+#endif
+        }
+        if (q.payload.size() != expect) {
+            if (payload_err) throw HostError{"bad_request", payload_err};
+            throw HostError{"bad_request", std::string(method_name) + ": payload is " +
+                            std::to_string(q.payload.size()) + " bytes, expected " + std::to_string(expect)};
+        }
+        data = q.payload.data();
+        return data;
+    }
+};
+
 // --- state ---------------------------------------------------------------------
 
 struct Session {
@@ -718,47 +771,8 @@ Json m_open_pixels(const Request& q) {
         throw HostError{"unsupported", "open_pixels: only space 'linear_prophoto' is supported"};
     const size_t expect = size_t(w) * size_t(h) * 3 * (f32 ? 4 : 2);
 
-    const uint8_t* src = nullptr;
-    void* shm_ptr = nullptr;
-    size_t shm_map_size = 0;
-    struct ShmGuard {
-        void*& ptr;
-        size_t& sz;
-        ~ShmGuard() {
-#ifndef _WIN32
-            if (ptr && sz) munmap(ptr, sz);
-#endif
-        }
-    } shm_guard{shm_ptr, shm_map_size};
-
-    const std::string in_shm = optional_string(q.params, "in_shm");
-    if (!in_shm.empty()) {
-#ifndef _WIN32
-        int fd = shm_open(in_shm.c_str(), O_RDONLY, 0);
-        if (fd < 0) throw HostError{"io_error", "open_pixels: shm_open failed for " + in_shm};
-        struct stat st{};
-        if (fstat(fd, &st) != 0 || size_t(st.st_size) < expect) {
-            close(fd);
-            throw HostError{"bad_request", "open_pixels: in_shm too small"};
-        }
-        shm_map_size = size_t(st.st_size);
-        void* m = mmap(nullptr, shm_map_size, PROT_READ, MAP_SHARED, fd, 0);
-        close(fd);
-        if (m == MAP_FAILED) {
-            shm_map_size = 0;
-            throw HostError{"io_error", "open_pixels: mmap failed"};
-        }
-        shm_ptr = m;
-        src = static_cast<const uint8_t*>(shm_ptr);
-#else
-        throw HostError{"unsupported", "open_pixels: in_shm unsupported on Windows"};
-#endif
-    } else {
-        if (q.payload.size() != expect)
-            throw HostError{"bad_request", "open_pixels: payload is " +
-                            std::to_string(q.payload.size()) + " bytes, expected " + std::to_string(expect)};
-        src = q.payload.data();
-    }
+    ShmReadMapping shm;
+    const uint8_t* src = shm.resolve(q, expect, "open_pixels");
 
     const auto t0 = Clock::now();
     Decoded d;
@@ -896,18 +910,18 @@ Json m_set_scene_frame(const Request& q) {
     if (w <= 0 || h <= 0 || w > 40000 || h > 40000)
         throw HostError{"bad_request", "set_scene_frame: bad dimensions"};
     const size_t expect = size_t(w) * h * 3 * sizeof(float);
-    if (q.payload.size() != expect)
-        throw HostError{"bad_request", "set_scene_frame: payload is " +
-                        std::to_string(q.payload.size()) + ", expected " + std::to_string(expect)};
+    ShmReadMapping shm;
+    const uint8_t* src = shm.resolve(q, expect, "set_scene_frame");
     std::vector<float> frame(size_t(w) * h * 3);
-    // Byte-wise so the wire contract does not depend on host alignment.
-    const uint8_t* src = q.payload.data();
+#if defined(_WIN32) || (defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+    std::memcpy(frame.data(), src, expect);
+#else
     for (size_t i = 0; i < frame.size(); ++i) {
         const uint32_t bits = uint32_t(src[4 * i]) | uint32_t(src[4 * i + 1]) << 8 |
                               uint32_t(src[4 * i + 2]) << 16 | uint32_t(src[4 * i + 3]) << 24;
-        uint32_t b = bits;
-        std::memcpy(&frame[i], &b, 4);
+        std::memcpy(&frame[i], &bits, 4);
     }
+#endif
     const spk_status st = spk_set_scene_frame(s->handle, frame.data(), uint32_t(w), uint32_t(h));
     if (st != SPK_OK) engine_fail(st, "set_scene_frame");
     Json r = Json::object();
@@ -1113,8 +1127,9 @@ Json m_write_image(const Request& q) {
     if (space.empty()) throw HostError{"bad_request", "color_space must be sRGB, display-p3 or prophoto"};
     const int w = q.params.at("width").as_int(0), h = q.params.at("height").as_int(0);
     if (w <= 0 || h <= 0) throw HostError{"bad_request", "width and height are required"};
-    if (q.payload.size() != size_t(w) * size_t(h) * 8)
-        throw HostError{"bad_request", "payload must be width*height*8 bytes of rgba16"};
+    const size_t expect = size_t(w) * size_t(h) * 8;
+    ShmReadMapping shm;
+    const uint8_t* src = shm.resolve(q, expect, "write_image", "payload must be width*height*8 bytes of rgba16");
     const bool overwrite = q.params.at("overwrite").as_bool(false);
     const int quality = q.params.at("quality").as_int(92);
     std::vector<uint8_t> icc, bytes;
@@ -1131,7 +1146,7 @@ Json m_write_image(const Request& q) {
     }
     const Exif* ex = exif ? &*exif : nullptr;
     const size_t pixels = size_t(w) * h;
-    auto sample = [&](size_t i) { return uint16_t(q.payload[2 * i] | (q.payload[2 * i + 1] << 8)); };
+    auto sample = [&](size_t i) { return uint16_t(src[2 * i] | (src[2 * i + 1] << 8)); };
     bool ok;
     if (format == "tiff16") {
         std::vector<uint16_t> rgb(pixels * 3);
