@@ -29,6 +29,12 @@
 #include <string>
 #include <thread>
 #include <vector>
+#ifndef _WIN32
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 #include "image_io.hpp"
 #include "json.hpp"
@@ -159,6 +165,32 @@ void respond_error(uint32_t id, const std::string& code, const std::string& mess
 }
 
 void emit_event(Json event) { write_frame(event); }
+
+#ifndef _WIN32
+bool write_posix_shm(const std::string& name, const void* data, size_t bytes) {
+    if (name.empty() || name[0] != '/' || bytes == 0 || !data) return false;
+    shm_unlink(name.c_str());
+    int fd = shm_open(name.c_str(), O_CREAT | O_EXCL | O_RDWR, 0600);
+    if (fd < 0) return false;
+    long pg = sysconf(_SC_PAGESIZE);
+    size_t page = (pg > 0) ? size_t(pg) : 4096;
+    size_t aligned = ((bytes + page - 1) / page) * page;
+    if (ftruncate(fd, off_t(aligned)) != 0) {
+        close(fd);
+        shm_unlink(name.c_str());
+        return false;
+    }
+    void* ptr = mmap(nullptr, aligned, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    close(fd);
+    if (ptr == MAP_FAILED) {
+        shm_unlink(name.c_str());
+        return false;
+    }
+    std::memcpy(ptr, data, bytes);
+    munmap(ptr, aligned);
+    return true;
+}
+#endif
 
 // --- state ---------------------------------------------------------------------
 
@@ -375,6 +407,9 @@ struct Running {
 Json m_hello(const Request&) {
     Json r = Json::object();
     r.set("protocol", number(kProtocol));
+#ifndef _WIN32
+    r.set("shm", Json(true));
+#endif
     r.set("host_version", str(SPEKTRALAB_HOST_VERSION));
     r.set("build_info", str(spk_build_info()));
     r.set("resources_dir", str(path_utf8(g.resources)));
@@ -676,41 +711,67 @@ Json m_open_pixels(const Request& q) {
     const std::string space = q.params.has("space") ? q.params.at("space").as_string() : "linear_prophoto";
     if (w <= 0 || h <= 0 || w > 40000 || h > 40000)
         throw HostError{"bad_request", "open_pixels: bad dimensions"};
-    // 2026-11-11 (X3Lumina): `rgb32f` is the float twin of `rgb16le`. Same
-    // space, same byte order, three little-endian float32 per pixel -- but the
-    // samples ARE the linear ProPhoto values, so nothing is quantised and
-    // nothing is clamped: >1.0 headroom and negative components survive into
-    // the engine, which is the whole point (the 16-bit wire cuts both at
-    // px_put / SpkHost). Used by the generic-RAW Core Image decode path, where
-    // Apple's decoder hands us scene-linear floats that already exceed 1.
     const bool f32 = (format == "rgb32f");
     if (!f32 && format != "rgb16le")
         throw HostError{"unsupported", "open_pixels: only formats 'rgb16le' and 'rgb32f' are supported"};
     if (space != "linear_prophoto")
         throw HostError{"unsupported", "open_pixels: only space 'linear_prophoto' is supported"};
     const size_t expect = size_t(w) * size_t(h) * 3 * (f32 ? 4 : 2);
-    if (q.payload.size() != expect)
-        throw HostError{"bad_request", "open_pixels: payload is " +
-                        std::to_string(q.payload.size()) + " bytes, expected " + std::to_string(expect)};
+
+    const uint8_t* src = nullptr;
+    void* shm_ptr = nullptr;
+    size_t shm_map_size = 0;
+    struct ShmGuard {
+        void*& ptr;
+        size_t& sz;
+        ~ShmGuard() {
+#ifndef _WIN32
+            if (ptr && sz) munmap(ptr, sz);
+#endif
+        }
+    } shm_guard{shm_ptr, shm_map_size};
+
+    const std::string in_shm = optional_string(q.params, "in_shm");
+    if (!in_shm.empty()) {
+#ifndef _WIN32
+        int fd = shm_open(in_shm.c_str(), O_RDONLY, 0);
+        if (fd < 0) throw HostError{"io_error", "open_pixels: shm_open failed for " + in_shm};
+        struct stat st{};
+        if (fstat(fd, &st) != 0 || size_t(st.st_size) < expect) {
+            close(fd);
+            throw HostError{"bad_request", "open_pixels: in_shm too small"};
+        }
+        shm_map_size = size_t(st.st_size);
+        void* m = mmap(nullptr, shm_map_size, PROT_READ, MAP_SHARED, fd, 0);
+        close(fd);
+        if (m == MAP_FAILED) {
+            shm_map_size = 0;
+            throw HostError{"io_error", "open_pixels: mmap failed"};
+        }
+        shm_ptr = m;
+        src = static_cast<const uint8_t*>(shm_ptr);
+#else
+        throw HostError{"unsupported", "open_pixels: in_shm unsupported on Windows"};
+#endif
+    } else {
+        if (q.payload.size() != expect)
+            throw HostError{"bad_request", "open_pixels: payload is " +
+                            std::to_string(q.payload.size()) + " bytes, expected " + std::to_string(expect)};
+        src = q.payload.data();
+    }
 
     const auto t0 = Clock::now();
     Decoded d;
     d.frame.width = uint32_t(w);
     d.frame.height = uint32_t(h);
     d.frame.rgb.resize(size_t(w) * size_t(h) * 3);
-    const uint8_t* src = q.payload.data();
     if (f32) {
-        // Host and the client are both little-endian; memcpy keeps the float
-        // bit patterns exactly as the caller measured them.
         std::memcpy(d.frame.rgb.data(), src, expect);
     } else {
         for (size_t i = 0; i < d.frame.rgb.size(); ++i) {
             const uint16_t u = uint16_t(src[2 * i]) | uint16_t(src[2 * i + 1]) << 8;
-            d.frame.rgb[i] = float(u);        // integer code, as decode_tiff stores it
+            d.frame.rgb[i] = float(u);
         }
-        // linear ProPhoto codes -> linear ProPhoto floats. The transform is
-        // identity by matrix but not by bit pattern (invert3 roundtrip), and the
-        // file path goes through it too -- replicate it for parity.
         codes_to_linear_prophoto(linear_prophoto_space(), d.frame.rgb, 65536);
     }
     d.decode_ms = ms_since(t0);
@@ -1144,12 +1205,19 @@ void dispatch(const Request& q) {
     else if (m == "probe") result = m_probe(q);
     else if (m == "thumbnail") result = m_thumbnail(q, payload);
     else if (m == "decode_raw_frame") {
-        // Streamed: the frame is owned here only long enough to be written out
-        // chunk by chunk, so a 100 MP decode never exists twice in this process.
         std::shared_ptr<std::vector<float>> frame;
         result = m_decode_raw_frame(q, frame);
-        respond_ok_streamed(q.id, std::move(result), frame->data(),
-                            frame->size() * sizeof(float));
+        const size_t nbytes = frame->size() * sizeof(float);
+#ifndef _WIN32
+        const std::string out_shm = optional_string(q.params, "out_shm");
+        if (!out_shm.empty() && nbytes > 0 && write_posix_shm(out_shm, frame->data(), nbytes)) {
+            result.set("out_shm", str(out_shm));
+            result.set("out_shm_bytes", number(double(nbytes)));
+            respond_ok(q.id, std::move(result));
+            return;
+        }
+#endif
+        respond_ok_streamed(q.id, std::move(result), frame->data(), nbytes);
         return;
     }
     else if (m == "open") result = m_open(q);
@@ -1160,7 +1228,18 @@ void dispatch(const Request& q) {
     else if (m == "set_params") result = m_set_params(q);
     else if (m == "get_params") result = m_get_params(q);
     else if (m == "solve") result = m_solve(q);
-    else if (m == "render") result = m_render(q, payload);
+    else if (m == "render") {
+        result = m_render(q, payload);
+#ifndef _WIN32
+        const std::string out_shm = optional_string(q.params, "out_shm");
+        if (!out_shm.empty() && !payload.empty() && write_posix_shm(out_shm, payload.data(), payload.size())) {
+            result.set("out_shm", str(out_shm));
+            result.set("out_shm_bytes", number(double(payload.size())));
+            respond_ok(q.id, std::move(result));
+            return;
+        }
+#endif
+    }
     else if (m == "scene_latitude") result = m_scene_latitude(q);
     else if (m == "overscan_geometry") result = m_overscan_geometry(q);
     else if (m == "preview_stock_lut") result = m_preview_stock_lut(q, payload);
