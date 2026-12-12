@@ -113,6 +113,19 @@ inline float sample_channel(const float* src, int w, int h,
     return top + (bot - top) * fy;
 }
 
+/* Lensfun can return NaN source coordinates when a distortion model is
+   evaluated outside its valid radius. Clamping a NaN still yields NaN, and
+   casting it to int is undefined behaviour (on MSVC it can index far outside
+   the frame). Keep the original pixel instead -- same policy as macOS
+   x3l_lens.cpp safe_sample(). */
+inline float safe_sample(const float* src, int w, int h, float sx, float sy,
+                         int channel, int dx, int dy)
+{
+    if (!std::isfinite(sx) || !std::isfinite(sy))
+        return src[(size_t(dy) * size_t(w) + size_t(dx)) * 3 + channel];
+    return sample_channel(src, w, h, sx, sy, channel);
+}
+
 std::string fmt_float(float v)
 {
     char b[32];
@@ -236,8 +249,6 @@ bool apply_lensfun(FloatImage& frame, const Metadata& meta,
 
     const lfCamera** cams = find_cameras(meta.make, meta.model);
     const lfCamera* cam = (cams && cams[0]) ? cams[0] : nullptr;
-    float crop = cam ? cam->CropFactor : 1.0f;
-    if (crop <= 0.0f) crop = 1.0f;
     if (cam) {
         out.camera = std::string(cam->Maker ? cam->Maker : "") + " " +
                      std::string(cam->Model ? cam->Model : "");
@@ -295,7 +306,18 @@ bool apply_lensfun(FloatImage& frame, const Metadata& meta,
         if (cams) lf_free(cams);
         return finish(true);
     }
-    out.supported = true;
+    /* Crop factor comes from the camera profile first, then the lens profile.
+       Never guess 1.0: vignetting is normalised by crop and an arbitrary value
+       can blow the coefficients up to ~1e5 (same rule as macOS x3l_lens.cpp). */
+    float crop = cam ? cam->CropFactor : 0.0f;
+    if (!(crop >= 0.5f && crop <= 10.0f)) crop = lens->CropFactor;
+    if (!(crop >= 0.5f && crop <= 10.0f)) {
+        out.reason = "crop factor unknown (camera not in database)";
+        if (lenses) lf_free(lenses);
+        if (cams) lf_free(cams);
+        return finish(true);
+    }
+
     out.lens = std::string(lens->Maker ? lens->Maker : "") + " " +
                std::string(lens->Model ? lens->Model : "");
 
@@ -305,6 +327,19 @@ bool apply_lensfun(FloatImage& frame, const Metadata& meta,
     out.focal = fmt_float(focal) + "mm f/" + fmt_float(aperture);
 
     const int request = LF_MODIFY_DISTORTION | LF_MODIFY_TCA | LF_MODIFY_VIGNETTING;
+    /* Probe the calibration at this focal/aperture with a 1x1 modifier before
+       touching the real frame. A matched lens can still have no calibration at
+       the shot settings; macOS reports that as unsupported instead of leaving
+       a UI switch on that never moves a pixel. */
+    lfModifier probe(lens, crop, 1, 1);
+    if (probe.Initialize(lens, LF_PF_F32, focal, aperture, 1000.0f,
+                         1.0f, lens->Type, request, false) == 0) {
+        out.reason = "profile has no calibration for this focal/aperture";
+        if (lenses) lf_free(lenses);
+        if (cams) lf_free(cams);
+        return finish(true);
+    }
+
     lfModifier mod(lens, crop, int(frame.width), int(frame.height));
     int flags = mod.Initialize(lens, LF_PF_F32, focal, aperture, 1000.0f,
                                1.0f, lens->Type, request, false);
@@ -317,6 +352,7 @@ bool apply_lensfun(FloatImage& frame, const Metadata& meta,
         out.reason = "profile has no calibration for this focal/aperture";
         return finish(true);
     }
+    out.supported = true;
 
     const int w = int(frame.width), h = int(frame.height);
 
@@ -352,9 +388,9 @@ bool apply_lensfun(FloatImage& frame, const Metadata& meta,
                 for (int x = 0; x < w; ++x) {
                     float sx = one[size_t(x) * 2], sy = one[size_t(x) * 2 + 1];
                     float* d = dst.data() + (size_t(y) * w + x) * 3;
-                    d[0] = sample_channel(src, w, h, sx, sy, 0);
-                    d[1] = sample_channel(src, w, h, sx, sy, 1);
-                    d[2] = sample_channel(src, w, h, sx, sy, 2);
+                    d[0] = safe_sample(src, w, h, sx, sy, 0, x, y);
+                    d[1] = safe_sample(src, w, h, sx, sy, 1, x, y);
+                    d[2] = safe_sample(src, w, h, sx, sy, 2, x, y);
                 }
                 remapped = true;
                 continue;
@@ -362,9 +398,9 @@ bool apply_lensfun(FloatImage& frame, const Metadata& meta,
             for (int x = 0; x < w; ++x) {
                 const float* c = coord.data() + size_t(x) * 6;
                 float* d = dst.data() + (size_t(y) * w + x) * 3;
-                d[0] = sample_channel(src, w, h, c[0], c[1], 0);
-                d[1] = sample_channel(src, w, h, c[2], c[3], 1);
-                d[2] = sample_channel(src, w, h, c[4], c[5], 2);
+                d[0] = safe_sample(src, w, h, c[0], c[1], 0, x, y);
+                d[1] = safe_sample(src, w, h, c[2], c[3], 1, x, y);
+                d[2] = safe_sample(src, w, h, c[4], c[5], 2, x, y);
             }
             remapped = true;
         }
