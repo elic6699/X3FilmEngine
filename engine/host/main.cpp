@@ -1204,7 +1204,11 @@ Json m_decode_raw_frame(const Request& q, std::vector<uint8_t>& payload) {
     /* long_edge is a TOP-LEVEL key: decode_options() rejects unknown keys
        inside `decode`, exactly as the macOS host does. */
     const uint32_t long_edge = uint32_t(std::max(0, q.params.at("long_edge").as_int(0)));
-    const DecodeOptions options = decode_options(q.params.at("decode"));
+    DecodeOptions options = decode_options(q.params.at("decode"));
+    // c1e9921: for previews, let the Bayer/headroom decoders run at half
+    // sensor resolution when the native frame is at least 2x the request.
+    // Full-resolution exports (long_edge == 0) keep the original path.
+    if (long_edge > 0) options.preview_long_edge = long_edge;
     const std::string output = optional_string(q.params, "output", "rgb_f32le");
     if (output != "rgb_f32le" && output != "rgb_f32le_lin" && output != "rgba8" &&
         output != "jpeg" && output != "tiff16" && output != "rgb16" && output != "dng")
@@ -1869,7 +1873,7 @@ void reader() {
 void usage() {
     std::fprintf(stderr,
                  "usage: spektralab-host --resources <engine-resources-dir> [--device <index>] "
-                 "[--log-level error|info|debug]\n"
+                 "[--decode-only] [--log-level error|info|debug]\n"
                  "Speaks desktop/HOST-PROTOCOL.md on stdin/stdout.\n");
 }
 
@@ -1879,11 +1883,13 @@ int main(int argc, char** argv) {
     set_binary_stdio();
     const std::vector<std::string> args = utf8_args(argc, argv);
     std::string resources;
+    bool decode_only = false;
     for (size_t i = 1; i < args.size(); ++i) {
         const std::string& a = args[i];
         const bool has_value = i + 1 < args.size();
         if (a == "--resources" && has_value) resources = args[++i];
         else if (a == "--device" && has_value) set_env("SPEKTRAFILM_VULKAN_DEVICE", args[++i]);
+        else if (a == "--decode-only") decode_only = true;
         else if (a == "--log-level" && has_value) {
             const std::string& v = args[++i];
             g_log_level = v == "error" ? 0 : v == "debug" ? 2 : 1;
@@ -1901,16 +1907,24 @@ int main(int argc, char** argv) {
     // Default: beside the executable, as build/host-<os>-x64/ stages it.
     if (resources.empty()) resources = path_utf8(executable_dir(argv[0]) / "engine");
     g.resources = utf8_path(resources);
-    const auto t0 = Clock::now();
-    g.engine = spk_engine_create(resources.c_str(), nullptr);
-    if (!g.engine) {
-        g.engine_error = spk_last_error(nullptr);
-        log_line(0, "engine did not start: " + g.engine_error);
+    if (decode_only) {
+        // c1e9921: a decode-only process never creates the Vulkan engine, so
+        // preview/RAW ingest can start without GPU resources.
+        g.engine = nullptr;
+        g.engine_error = "decode-only mode";
+        log_line(1, "started in decode-only mode (GPU engine skipped)");
     } else {
-        Json caps = parse_json(spk_capabilities(g.engine));
-        log_line(1, "engine up in " + std::to_string(int(ms_since(t0))) + " ms on " +
-                        caps.at("backend").at("gpu").as_string() + " (" +
-                        caps.at("backend").at("math_mode").as_string() + ")");
+        const auto t0 = Clock::now();
+        g.engine = spk_engine_create(resources.c_str(), nullptr);
+        if (!g.engine) {
+            g.engine_error = spk_last_error(nullptr);
+            log_line(0, "engine did not start: " + g.engine_error);
+        } else {
+            Json caps = parse_json(spk_capabilities(g.engine));
+            log_line(1, "engine up in " + std::to_string(int(ms_since(t0))) + " ms on " +
+                            caps.at("backend").at("gpu").as_string() + " (" +
+                            caps.at("backend").at("math_mode").as_string() + ")");
+        }
     }
     std::thread work(worker);
     reader();   // never returns: exits through quit()

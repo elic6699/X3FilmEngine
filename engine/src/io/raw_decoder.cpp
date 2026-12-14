@@ -382,7 +382,8 @@ bool decode_raw_compatible(const std::filesystem::path& source,
 
 bool decode_raw_compatible(const std::filesystem::path& source, const std::array<float, 4>* user_mul,
                            DecodedRaw& out, std::string& error,
-                           double highlight_reconstruct) {
+                           double highlight_reconstruct,
+                           bool half_size) {
     error.clear();
     const auto total_start = Clock::now();
     try {
@@ -409,6 +410,10 @@ bool decode_raw_compatible(const std::filesystem::path& source, const std::array
             raw = std::move(owned);
         }
         configure_compatible(raw->imgdata.params);
+        // c1e9921 preview fast path: LibRaw unpacks every 2x2 sensor block as
+        // one pixel before demosaic. Only used when the requested preview long
+        // edge is <= half the native sensor long edge.
+        if (half_size) raw->imgdata.params.half_size = 1;
         if (user_mul) {
             // A caller-chosen white balance (the host's Temperature/Tint):
             // LibRaw's own user multipliers replace the as-shot ones, through
@@ -738,7 +743,8 @@ bool decode_raw_monochrome(const std::filesystem::path& source,
 bool decode_raw_headroom(const std::filesystem::path& source,
                          DecodedRaw& out, std::string& error,
                          double highlight_reconstruct,
-                         const std::array<float, 4>* user_mul) {
+                         const std::array<float, 4>* user_mul,
+                         bool half_size) {
     error.clear();
     const auto total_start = Clock::now();
     try {
@@ -753,6 +759,9 @@ bool decode_raw_headroom(const std::filesystem::path& source,
         }
         auto raw = std::make_unique<HeadroomLibRaw>();
         configure_compatible(raw->imgdata.params);
+        // c1e9921 preview fast path (headroom is the Windows float_opposed
+        // carrier): half_size makes LibRaw collapse each 2x2 sensor block.
+        if (half_size) raw->imgdata.params.half_size = 1;
         // LibRaw's Ignore mode prevents WB multipliers above one, but does not
         // reconstruct sensor saturation and still uses uint16 intermediates.
         raw->imgdata.params.highlight = 1;

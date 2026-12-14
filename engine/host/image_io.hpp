@@ -74,6 +74,11 @@ struct DecodeOptions {
     // the frame to an unclamped float exit and rebuilds clipped channels from
     // their opposing channels before the colour matrix.
     double highlight_reconstruct = 0.0;
+    // Preview long-edge hint (> 0). When the native RAW sensor long edge is at
+    // least 2x preview_long_edge, Bayer/LibRaw decoders use a 2x2 half-size
+    // fast path (4x fewer pixels and ~4x lower memory) before resize_area.
+    // Full-resolution exports (0) keep the original decode path.
+    uint32_t preview_long_edge = 0;
 };
 // Thrown as a plain error string prefixed "unsupported:" when a decode option
 // cannot be honoured for this file.

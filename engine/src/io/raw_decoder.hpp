@@ -100,7 +100,8 @@ bool decode_raw_compatible(const std::filesystem::path& source,
 // 0 keeps the byte-for-byte compatible16 output.
 bool decode_raw_compatible(const std::filesystem::path& source, const std::array<float, 4>* user_mul,
                            DecodedRaw& out, std::string& error,
-                           double highlight_reconstruct = 0.0);
+                           double highlight_reconstruct = 0.0,
+                           bool half_size = false);
 
 // Monochrome sensor bypass (X3Lumina 2026-11-13): no demosaic, no white
 // balance and no colour matrix. Reads the unpacked single-channel sensor
@@ -128,6 +129,7 @@ bool decode_raw_monochrome(const std::filesystem::path& source,
 bool decode_raw_headroom(const std::filesystem::path& source,
                          DecodedRaw& out, std::string& error,
                          double highlight_reconstruct = 0.0,
-                         const std::array<float, 4>* user_mul = nullptr);
+                         const std::array<float, 4>* user_mul = nullptr,
+                         bool half_size = false);
 
 }  // namespace spk::io

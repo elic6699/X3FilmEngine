@@ -26,9 +26,20 @@ namespace fs = std::filesystem;
 // ---------------------------------------------------------------------------
 // small utilities
 
+// c1e9921: let operators cap decode-side worker threads (1..64) when a
+// low-power/preview process must not saturate every core.
+static unsigned effective_decode_threads() {
+    unsigned cap = hardware_threads();
+    if (const char* env = std::getenv("X3L_DECODE_THREADS")) {
+        const int v = std::atoi(env);
+        if (v >= 1 && v <= 64) cap = std::min<unsigned>(cap, static_cast<unsigned>(v));
+    }
+    return std::max<unsigned>(1u, cap);
+}
+
 template <typename F>
 static void parallel_rows(uint32_t rows, F&& body) {
-    const unsigned threads = std::min<unsigned>(hardware_threads(), std::max<uint32_t>(1, rows / 16));
+    const unsigned threads = std::min<unsigned>(effective_decode_threads(), std::max<uint32_t>(1, rows / 16));
     if (threads <= 1) { body(0u, rows); return; }
     std::vector<std::thread> pool;
     const uint32_t step = (rows + threads - 1) / threads;
@@ -797,15 +808,20 @@ bool decode_linear_prophoto(const fs::path& path, const DecodeOptions& options, 
                 return false;
             }
         }
+        // c1e9921: native sensor long edge >= 2x the preview request -> let
+        // LibRaw decode at half sensor resolution (4x fewer pixels / bytes)
+        // before resize_area. Exports (preview_long_edge == 0) are untouched.
+        const bool use_half = (options.preview_long_edge > 0 &&
+                               std::max(probe.width, probe.height) >= options.preview_long_edge * 2);
         const bool ok = options.raw_mode == "headroom"
                             ? spk::io::decode_raw_headroom(path, decoded, error,
                                                            options.highlight_reconstruct,
-                                                           custom_wb ? &mul : nullptr)
+                                                           custom_wb ? &mul : nullptr, use_half)
                             : options.raw_mode == "mono"
                                 ? spk::io::decode_raw_monochrome(path, decoded, error)
                                 : spk::io::decode_raw_compatible(
                                       path, custom_wb ? &mul : nullptr, decoded, error,
-                                      options.highlight_reconstruct);
+                                      options.highlight_reconstruct, use_half);
         if (!ok) return false;
         /* 重建统计往 probe 带一层：调用方（decode_raw_frame 的回包）要报「这一帧
          * 真的重建了没有、重建了多少像素」，不能拿请求参数当结论。 */
