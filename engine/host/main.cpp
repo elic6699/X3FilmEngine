@@ -388,7 +388,8 @@ struct Result {
 
 // Engine pixels -> the requested wire format. Fills `image` and `payload`.
 void package_pixels(const spk_result& r, const std::string& source_space, const Json& params, Json& image,
-                    std::vector<uint8_t>& payload) {
+                    std::vector<uint8_t>& payload, const std::string& out_shm = {},
+                    bool* wrote_shm = nullptr, size_t* shm_bytes = nullptr) {
     const std::string format = optional_string(params, "format", "rgba8");
     std::string display = optional_string(params, "display");
     if (format != "rgba8" && format != "rgba16") throw HostError{"bad_request", "format must be rgba8 or rgba16"};
@@ -399,14 +400,32 @@ void package_pixels(const spk_result& r, const std::string& source_space, const 
     image.set("height", number(h));
     image.set("format", str(format));
     if (format == "rgba16" && display.empty()) {
-        payload.resize(size_t(w) * h * 8);
+        const size_t total_bytes = size_t(w) * h * 8;
+        image.set("color_space", str(source_space));
+        image.set("row_bytes", number(double(w) * 8));
+#if !defined(_WIN32) && defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+        if (!out_shm.empty() && stride == w && total_bytes > 0 && write_posix_shm(out_shm, r.rgba16, total_bytes)) {
+            if (wrote_shm) *wrote_shm = true;
+            if (shm_bytes) *shm_bytes = total_bytes;
+            return;
+        }
+#endif
+        payload.resize(total_bytes);
+#if defined(_WIN32) || (defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+        if (stride == w) {
+            std::memcpy(payload.data(), r.rgba16, total_bytes);
+        } else {
+            for (uint32_t y = 0; y < h; ++y) {
+                std::memcpy(&payload[size_t(y) * w * 8], r.rgba16 + size_t(y) * stride * 4, size_t(w) * 8);
+            }
+        }
+#else
         for (uint32_t y = 0; y < h; ++y) {
             const uint16_t* row = r.rgba16 + size_t(y) * stride * 4;
             uint8_t* out = &payload[size_t(y) * w * 8];
             for (size_t i = 0; i < size_t(w) * 4; ++i) { out[2 * i] = uint8_t(row[i]); out[2 * i + 1] = uint8_t(row[i] >> 8); }
         }
-        image.set("color_space", str(source_space));
-        image.set("row_bytes", number(double(w) * 8));
+#endif
         return;
     }
     const std::string target = engine_space_name(display);
@@ -420,9 +439,23 @@ void package_pixels(const spk_result& r, const std::string& source_space, const 
     } else {
         std::vector<uint16_t> px;
         t.encode_rgba16(lin, px);
-        payload.resize(px.size() * 2);
-        for (size_t i = 0; i < px.size(); ++i) { payload[2 * i] = uint8_t(px[i]); payload[2 * i + 1] = uint8_t(px[i] >> 8); }
+        const size_t total_bytes = px.size() * 2;
         image.set("row_bytes", number(double(w) * 8));
+        image.set("color_space", str(target));
+#if !defined(_WIN32) && defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+        if (!out_shm.empty() && total_bytes > 0 && write_posix_shm(out_shm, px.data(), total_bytes)) {
+            if (wrote_shm) *wrote_shm = true;
+            if (shm_bytes) *shm_bytes = total_bytes;
+            return;
+        }
+#endif
+        payload.resize(total_bytes);
+#if defined(_WIN32) || (defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+        if (total_bytes > 0) std::memcpy(payload.data(), px.data(), total_bytes);
+#else
+        for (size_t i = 0; i < px.size(); ++i) { payload[2 * i] = uint8_t(px[i]); payload[2 * i + 1] = uint8_t(px[i] >> 8); }
+#endif
+        return;
     }
     image.set("color_space", str(target));
 }
@@ -709,9 +742,13 @@ Json m_decode_raw_frame(const Request& q, std::shared_ptr<std::vector<float>>& f
     // X-Trans (Fujifilm) demosaic is CPU-bound and single-threaded in LibRaw:
     // 26 MP takes ~11 s at passes=3. A preview only needs a small frame, so use
     // the deterministic fast pass count there (2x faster). Full-resolution
-    // exports (long_edge == 0) keep the original quality. This field only
-    // reaches LibRaw's X-Trans branch; Bayer/headroom/mono are untouched.
-    if (long_edge > 0) options.xtrans_quality = 2;
+    // exports (long_edge == 0) keep the original quality. For Bayer sources
+    // whose native long edge is >= 2x long_edge, preview_long_edge also enables
+    // the 2x2 half-size fast path to cut decode CPU & memory by ~4x.
+    if (long_edge > 0) {
+        options.xtrans_quality = 2;
+        options.preview_long_edge = long_edge;
+    }
     Decoded d = decode_frame(path, options);
     if (d.probe.kind != FileKind::Raw)
         throw HostError{"unsupported", "decode_raw_frame: only camera RAW files are supported"};
@@ -956,9 +993,16 @@ Json m_render(const Request& q, std::vector<uint8_t>& payload) {
     progress_event(*s, progress_id, 0.9, "transform");
     const auto t1 = Clock::now();
     Json image;
-    package_pixels(result.r, s->output_space, q.params, image, payload);
+    const std::string out_shm = optional_string(q.params, "out_shm");
+    bool wrote_shm = false;
+    size_t shm_bytes = 0;
+    package_pixels(result.r, s->output_space, q.params, image, payload, out_shm, &wrote_shm, &shm_bytes);
     Json r = Json::object();
     r.set("image", std::move(image));
+    if (wrote_shm) {
+        r.set("out_shm", str(out_shm));
+        r.set("out_shm_bytes", number(double(shm_bytes)));
+    }
     r.set("tier", str(tier));
     r.set("reprinted", Json(reprinted));
     r.set("negative_was_cached", Json(result.r.negative_was_cached != 0));
@@ -1246,6 +1290,10 @@ void dispatch(const Request& q) {
     else if (m == "render") {
         result = m_render(q, payload);
 #ifndef _WIN32
+        if (result.has("out_shm")) {
+            respond_ok(q.id, std::move(result));
+            return;
+        }
         const std::string out_shm = optional_string(q.params, "out_shm");
         if (!out_shm.empty() && !payload.empty() && write_posix_shm(out_shm, payload.data(), payload.size())) {
             result.set("out_shm", str(out_shm));
@@ -1370,7 +1418,7 @@ void reader() {
 void usage() {
     std::fprintf(stderr,
                  "usage: spektralab-host --resources <engine-resources-dir> [--device <index>] "
-                 "[--log-level error|info|debug]\n"
+                 "[--decode-only] [--log-level error|info|debug]\n"
                  "Speaks desktop/HOST-PROTOCOL.md on stdin/stdout.\n");
 }
 
@@ -1380,11 +1428,13 @@ int main(int argc, char** argv) {
     set_binary_stdio();
     const std::vector<std::string> args = utf8_args(argc, argv);
     std::string resources;
+    bool decode_only = false;
     for (size_t i = 1; i < args.size(); ++i) {
         const std::string& a = args[i];
         const bool has_value = i + 1 < args.size();
         if (a == "--resources" && has_value) resources = args[++i];
         else if (a == "--device" && has_value) set_env("SPEKTRAFILM_VULKAN_DEVICE", args[++i]);
+        else if (a == "--decode-only") decode_only = true;
         else if (a == "--log-level" && has_value) {
             const std::string& v = args[++i];
             g_log_level = v == "error" ? 0 : v == "debug" ? 2 : 1;
@@ -1402,16 +1452,22 @@ int main(int argc, char** argv) {
     // Default: beside the executable, as build/host-<os>-x64/ stages it.
     if (resources.empty()) resources = path_utf8(executable_dir(argv[0]) / "engine");
     g.resources = utf8_path(resources);
-    const auto t0 = Clock::now();
-    g.engine = spk_engine_create(resources.c_str(), nullptr);
-    if (!g.engine) {
-        g.engine_error = spk_last_error(nullptr);
-        log_line(0, "engine did not start: " + g.engine_error);
+    if (decode_only) {
+        g.engine = nullptr;
+        g.engine_error = "decode-only mode";
+        log_line(1, "started in decode-only mode (GPU engine skipped)");
     } else {
-        Json caps = parse_json(spk_capabilities(g.engine));
-        log_line(1, "engine up in " + std::to_string(int(ms_since(t0))) + " ms on " +
-                        caps.at("backend").at("gpu").as_string() + " (" +
-                        caps.at("backend").at("math_mode").as_string() + ")");
+        const auto t0 = Clock::now();
+        g.engine = spk_engine_create(resources.c_str(), nullptr);
+        if (!g.engine) {
+            g.engine_error = spk_last_error(nullptr);
+            log_line(0, "engine did not start: " + g.engine_error);
+        } else {
+            Json caps = parse_json(spk_capabilities(g.engine));
+            log_line(1, "engine up in " + std::to_string(int(ms_since(t0))) + " ms on " +
+                            caps.at("backend").at("gpu").as_string() + " (" +
+                            caps.at("backend").at("math_mode").as_string() + ")");
+        }
     }
     std::thread work(worker);
     reader();   // never returns: exits through quit()

@@ -85,7 +85,8 @@ bool decode_raw_compatible(const std::filesystem::path& source,
 // preview path only; 3 is the original quality and the default. Bayer paths
 // and every colour/WB/quantisation stage are unaffected.
 bool decode_raw_compatible(const std::filesystem::path& source, const std::array<float, 4>* user_mul,
-                           DecodedRaw& out, std::string& error, int xtrans_quality = 3);
+                           DecodedRaw& out, std::string& error, int xtrans_quality = 3,
+                           bool half_size = false);
 
 // Monochrome sensor bypass (X3Lumina 2026-11-13): no demosaic, no white
 // balance and no colour matrix. Reads the unpacked single-channel sensor
@@ -118,6 +119,7 @@ bool decode_raw_headroom(const std::filesystem::path& source,
 bool decode_raw_float_opposed(const std::filesystem::path& source,
                               const std::array<float, 4>* user_mul,
                               DecodedRaw& out, std::string& error,
-                              int xtrans_quality = 3);
+                              int xtrans_quality = 3,
+                              bool half_size = false);
 
 }  // namespace spk::io

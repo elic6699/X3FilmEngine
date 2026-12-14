@@ -65,6 +65,10 @@ struct DecodeOptions {
     // (long_edge > 0) uses the fast deterministic pass count; a full-resolution
     // export keeps the original 3-pass quality. Bayer paths are unaffected.
     int xtrans_quality = 3;
+    // Preview long-edge hint (> 0). When the native RAW sensor long edge is at
+    // least 2x preview_long_edge, Bayer/LibRaw decoders use a 2x2 half-size
+    // fast path (4x fewer pixels and ~4x lower memory) before resize_area.
+    uint32_t preview_long_edge = 0;
 };
 // Thrown as a plain error string prefixed "unsupported:" when a decode option
 // cannot be honoured for this file.

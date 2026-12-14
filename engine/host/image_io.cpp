@@ -25,9 +25,18 @@ namespace fs = std::filesystem;
 // ---------------------------------------------------------------------------
 // small utilities
 
+static unsigned effective_decode_threads() {
+    unsigned cap = hardware_threads();
+    if (const char* env = std::getenv("X3L_DECODE_THREADS")) {
+        const int v = std::atoi(env);
+        if (v >= 1 && v <= 64) cap = std::min<unsigned>(cap, static_cast<unsigned>(v));
+    }
+    return std::max<unsigned>(1u, cap);
+}
+
 template <typename F>
 static void parallel_rows(uint32_t rows, F&& body) {
-    const unsigned threads = std::min<unsigned>(hardware_threads(), std::max<uint32_t>(1, rows / 16));
+    const unsigned threads = std::min<unsigned>(effective_decode_threads(), std::max<uint32_t>(1, rows / 16));
     if (threads <= 1) { body(0u, rows); return; }
     std::vector<std::thread> pool;
     const uint32_t step = (rows + threads - 1) / threads;
@@ -804,6 +813,8 @@ bool decode_linear_prophoto(const fs::path& path, const DecodeOptions& options, 
                 return false;
             }
         }
+        const bool use_half = (options.preview_long_edge > 0 &&
+                               std::max(probe.width, probe.height) >= options.preview_long_edge * 2);
         const bool ok = options.raw_mode == "headroom"
                             ? spk::io::decode_raw_headroom(path, decoded, error)
                             : options.raw_mode == "mono"
@@ -811,10 +822,10 @@ bool decode_linear_prophoto(const fs::path& path, const DecodeOptions& options, 
                                 : options.raw_mode == "float_opposed"
                                     ? spk::io::decode_raw_float_opposed(
                                           path, custom_wb ? &mul : nullptr, decoded, error,
-                                          options.xtrans_quality)
+                                          options.xtrans_quality, use_half)
                                     : spk::io::decode_raw_compatible(
                                           path, custom_wb ? &mul : nullptr, decoded, error,
-                                          options.xtrans_quality);
+                                          options.xtrans_quality, use_half);
         if (!ok) return false;
         out.width = decoded.width;
         out.height = decoded.height;

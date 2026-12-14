@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <limits>
@@ -217,7 +218,8 @@ bool decode_raw_compatible(const std::filesystem::path& source,
 }
 
 bool decode_raw_compatible(const std::filesystem::path& source, const std::array<float, 4>* user_mul,
-                           DecodedRaw& out, std::string& error, int xtrans_quality) {
+                           DecodedRaw& out, std::string& error, int xtrans_quality,
+                           bool half_size) {
     error.clear();
     const auto total_start = Clock::now();
     try {
@@ -228,6 +230,7 @@ bool decode_raw_compatible(const std::filesystem::path& source, const std::array
         // LibRaw carries substantial metadata; keep it off the Windows stack.
         auto raw = std::make_unique<LibRaw>(LIBRAW_OPTIONS_NO_DATAERR_CALLBACK);
         configure_compatible(raw->imgdata.params);
+        if (half_size) raw->imgdata.params.half_size = 1;
         if (user_mul) {
             // A caller-chosen white balance (the host's Temperature/Tint):
             // LibRaw's own user multipliers replace the as-shot ones, through
@@ -566,10 +569,20 @@ bool invert3(const Mat3& m, Mat3& inv) {
 
 }  // namespace
 
+static unsigned resolve_decode_threads() {
+    unsigned cap = std::max(1u, std::min(8u, std::thread::hardware_concurrency()));
+    if (const char* env = std::getenv("X3L_DECODE_THREADS")) {
+        const int v = std::atoi(env);
+        if (v >= 1 && v <= 64) cap = std::min(cap, static_cast<unsigned>(v));
+    }
+    return std::max(1u, cap);
+}
+
 bool decode_raw_float_opposed(const std::filesystem::path& source,
                               const std::array<float, 4>* user_mul,
                               DecodedRaw& out, std::string& error,
-                              int xtrans_quality) {
+                              int xtrans_quality,
+                              bool half_size) {
     error.clear();
     const auto total_start = Clock::now();
     try {
@@ -619,7 +632,7 @@ bool decode_raw_float_opposed(const std::filesystem::path& source,
                               has_rgb_cam;
         if (!bayer_ok) {
             raw.reset();
-            return decode_raw_compatible(source, user_mul, out, error, xtrans_quality);
+            return decode_raw_compatible(source, user_mul, out, error, xtrans_quality, half_size);
         }
 
         const auto process_start = Clock::now();
@@ -711,6 +724,152 @@ bool decode_raw_float_opposed(const std::filesystem::path& source,
             }
         }
 
+        // 4. Camera -> Linear ProPhoto 3x3 matrix (exact inverse of sRGB/ProPhoto D50)
+        static constexpr Mat3 kSRGBToXYZD50 = {
+            0.4360747, 0.3850649, 0.1430804,
+            0.2225045, 0.7168786, 0.0606169,
+            0.0139322, 0.0971045, 0.7141733
+        };
+        static constexpr Mat3 kProPhotoToXYZD50 = {
+            0.7976749, 0.1351917, 0.0313534,
+            0.2880402, 0.7118741, 0.0000857,
+            0.0000000, 0.0000000, 0.8252100
+        };
+        Mat3 xyz_to_prophoto{};
+        if (!invert3(kProPhotoToXYZD50, xyz_to_prophoto)) {
+            raw.reset();
+            return decode_raw_compatible(source, user_mul, out, error, xtrans_quality, half_size);
+        }
+        Mat3 rgb_cam_mat{};
+        for (int r = 0; r < 3; ++r) {
+            for (int c = 0; c < 3; ++c) {
+                rgb_cam_mat[r * 3 + c] = static_cast<double>(color.rgb_cam[r][c]);
+            }
+        }
+        const Mat3 cam_to_prophoto = mul3(xyz_to_prophoto, mul3(kSRGBToXYZD50, rgb_cam_mat));
+        float M[9];
+        for (int i = 0; i < 9; ++i) M[i] = static_cast<float>(cam_to_prophoto[i]);
+
+        const float L[3] = {0.985f * wb_norm[0], 0.985f * wb_norm[1], 0.985f * wb_norm[2]};
+        const float min_L = std::min({L[0], L[1], L[2]});
+        auto smoothstep01 = [](float e0, float e1, float x) -> float {
+            const float t = std::clamp((x - e0) / std::max(e1 - e0, 1e-6f), 0.0f, 1.0f);
+            return t * t * (3.0f - 2.0f * t);
+        };
+
+        const int flip = sizes.flip;
+        const unsigned hw_threads = resolve_decode_threads();
+
+        // Fast 2x2 Bayer superpixel preview path: skips full-res bayer/clipped buffers
+        // and 5x5 demosaic (~4x less memory and much lower CPU/kernel VM overhead).
+        if (half_size && w >= 4 && h >= 4) {
+            const int hw = w / 2;
+            const int hh = h / 2;
+            const int out_w = (flip & 4) ? hh : hw;
+            const int out_h = (flip & 4) ? hw : hh;
+            std::vector<float> rgb(static_cast<size_t>(hw) * static_cast<size_t>(hh) * 3);
+
+            auto half_worker = [&](int hy0, int hy1) {
+                for (int hy = hy0; hy < hy1; ++hy) {
+                    const int y0 = hy * 2;
+                    const uint16_t* row0 = raw_img + static_cast<size_t>(y0 + top_m) * static_cast<size_t>(raw_w) + left_m;
+                    const uint16_t* row1 = raw_img + static_cast<size_t>(y0 + 1 + top_m) * static_cast<size_t>(raw_w) + left_m;
+                    for (int hx = 0; hx < hw; ++hx) {
+                        const int x0 = hx * 2;
+                        float ch[3] = {0.0f, 0.0f, 0.0f};
+                        int g_cnt = 0;
+                        bool any_clip = false;
+                        const uint16_t* rows[2] = {row0, row1};
+                        for (int dy = 0; dy < 2; ++dy) {
+                            for (int dx = 0; dx < 2; ++dx) {
+                                const int c4 = pat4[dy][dx];
+                                const int c3 = pat3[dy][dx];
+                                float blk = chan_black[c4];
+                                if (has_2d_black) {
+                                    blk += static_cast<float>(color.cblack[6 +
+                                        (static_cast<unsigned>(y0 + dy) % cb_rows) * cb_cols +
+                                        (static_cast<unsigned>(x0 + dx) % cb_cols)]);
+                                }
+                                const float denom = std::max(chan_white[c4] - blk, 1.0f);
+                                const float norm = (static_cast<float>(rows[dy][x0 + dx]) - blk) / denom;
+                                if (norm >= 0.88f) any_clip = true;
+                                const float val = norm * wb_norm[c3];
+                                if (c3 == 1) { ch[1] += val; ++g_cnt; }
+                                else         { ch[c3] = val; }
+                            }
+                        }
+                        if (g_cnt > 1) ch[1] *= (1.0f / static_cast<float>(g_cnt));
+
+                        const float max_ch = std::max({ch[0], ch[1], ch[2]});
+                        if (any_clip || max_ch > 0.94f * min_L) {
+                            const float over_t = smoothstep01(0.94f * min_L, 1.16f * min_L, max_ch);
+                            if (over_t > 0.0f) {
+                                const float rb_mid = 0.5f * (ch[0] + ch[2]);
+                                if (rb_mid > ch[1]) {
+                                    ch[1] = ch[1] + (0.82f * over_t) * (rb_mid - ch[1]);
+                                }
+                                const float desat_t = smoothstep01(1.15f * min_L, 2.15f * min_L, max_ch);
+                                if (desat_t > 0.0f) {
+                                    const float luma = 0.40f * ch[0] + 0.45f * ch[1] + 0.15f * ch[2];
+                                    const float y_hi = 0.55f * std::max({ch[0], ch[1], ch[2]}) + 0.45f * luma;
+                                    for (int c = 0; c < 3; ++c) {
+                                        ch[c] = ch[c] + desat_t * (y_hi - ch[c]);
+                                    }
+                                }
+                            }
+                        }
+
+                        const float R = ch[0], G = ch[1], B = ch[2];
+                        const float pr = M[0] * R + M[1] * G + M[2] * B;
+                        const float pg = M[3] * R + M[4] * G + M[5] * B;
+                        const float pb = M[6] * R + M[7] * G + M[8] * B;
+
+                        const int sy = (flip & 2) ? (hh - 1 - hy) : hy;
+                        const int sx = (flip & 1) ? (hw - 1 - hx) : hx;
+                        const int dr = (flip & 4) ? sx : sy;
+                        const int dc = (flip & 4) ? sy : sx;
+                        const size_t dst = (static_cast<size_t>(dr) * static_cast<size_t>(out_w) +
+                                            static_cast<size_t>(dc)) * 3;
+                        rgb[dst]     = pr;
+                        rgb[dst + 1] = pg;
+                        rgb[dst + 2] = pb;
+                    }
+                }
+            };
+
+            if (hw_threads <= 1 || hh < 64) {
+                half_worker(0, hh);
+            } else {
+                std::vector<std::thread> threads;
+                threads.reserve(hw_threads);
+                const int chunk = (hh + static_cast<int>(hw_threads) - 1) / static_cast<int>(hw_threads);
+                for (unsigned t = 0; t < hw_threads; ++t) {
+                    const int hy0 = static_cast<int>(t) * chunk;
+                    const int hy1 = std::min(hh, hy0 + chunk);
+                    if (hy0 < hy1) threads.emplace_back(half_worker, hy0, hy1);
+                }
+                for (auto& th : threads) th.join();
+            }
+
+            decoded.timings.process_ms = elapsed_ms(process_start);
+            std::copy(std::begin(wb_norm), std::end(wb_norm), decoded.metadata.post_scale_pre_mul.begin());
+            decoded.metadata.post_scale_pre_mul[3] = wb_norm[1];
+            for (unsigned row = 0; row < 3; ++row)
+                for (unsigned col = 0; col < 4; ++col)
+                    decoded.metadata.rgb_cam[row * 4 + col] = color.rgb_cam[row][col];
+            decoded.metadata.postprocess_black = color.black;
+            decoded.metadata.postprocess_maximum = color.maximum;
+            decoded.metadata.headroom_enabled = true;
+            decoded.metadata.white_balance_exposure_restore = 1.0f;
+            for (int i = 0; i < 9; ++i) decoded.metadata.camera_to_output[i] = M[i];
+            decoded.width = static_cast<uint32_t>(out_w);
+            decoded.height = static_cast<uint32_t>(out_h);
+            decoded.rgb = std::move(rgb);
+            decoded.timings.total_ms = elapsed_ms(total_start);
+            out = std::move(decoded);
+            return true;
+        }
+
         std::vector<float> bayer(npix);
         std::vector<uint8_t> clipped(npix, 0);
         size_t clipped_count = 0;
@@ -739,55 +898,19 @@ bool decode_raw_float_opposed(const std::filesystem::path& source,
             }
         }
 
-        // 4. Camera -> Linear ProPhoto 3x3 matrix (exact inverse of sRGB/ProPhoto D50)
-        static constexpr Mat3 kSRGBToXYZD50 = {
-            0.4360747, 0.3850649, 0.1430804,
-            0.2225045, 0.7168786, 0.0606169,
-            0.0139322, 0.0971045, 0.7141733
-        };
-        static constexpr Mat3 kProPhotoToXYZD50 = {
-            0.7976749, 0.1351917, 0.0313534,
-            0.2880402, 0.7118741, 0.0000857,
-            0.0000000, 0.0000000, 0.8252100
-        };
-        Mat3 xyz_to_prophoto{};
-        if (!invert3(kProPhotoToXYZD50, xyz_to_prophoto)) {
-            raw.reset();
-            return decode_raw_compatible(source, user_mul, out, error, xtrans_quality);
-        }
-        Mat3 rgb_cam_mat{};
-        for (int r = 0; r < 3; ++r) {
-            for (int c = 0; c < 3; ++c) {
-                rgb_cam_mat[r * 3 + c] = static_cast<double>(color.rgb_cam[r][c]);
-            }
-        }
-        const Mat3 cam_to_prophoto = mul3(xyz_to_prophoto, mul3(kSRGBToXYZD50, rgb_cam_mat));
-        float M[9];
-        for (int i = 0; i < 9; ++i) M[i] = static_cast<float>(cam_to_prophoto[i]);
-
         // 5. Unbounded Float32 Demosaic (Malvar 5x5 on unclipped, positive-tap Bilinear near
         //    clipped edges to eliminate ringing) + Anti-Magenta Highlight Reconstruction &
         //    Smooth Neutral Convergence (no negative chrom injection, handles 1px specular
         //    glints where bilinear G is pulled down by dark neighbors) + Matrix + EXIF Flip.
-        const float L[3] = {0.985f * wb_norm[0], 0.985f * wb_norm[1], 0.985f * wb_norm[2]};
-        const float min_L = std::min({L[0], L[1], L[2]});
-
         auto sample = [&](int y, int x) -> float {
             const int cy = std::clamp(y, 0, h - 1);
             const int cx = std::clamp(x, 0, w - 1);
             return bayer[static_cast<size_t>(cy) * static_cast<size_t>(w) + static_cast<size_t>(cx)];
         };
-        auto smoothstep01 = [](float e0, float e1, float x) -> float {
-            const float t = std::clamp((x - e0) / std::max(e1 - e0, 1e-6f), 0.0f, 1.0f);
-            return t * t * (3.0f - 2.0f * t);
-        };
 
-        const int flip = sizes.flip;
         const int out_w = (flip & 4) ? h : w;
         const int out_h = (flip & 4) ? w : h;
         std::vector<float> rgb(npix * 3);
-
-        const unsigned hw_threads = std::max(1u, std::min(8u, std::thread::hardware_concurrency()));
         auto worker = [&](int y0, int y1) {
             for (int y = y0; y < y1; ++y) {
                 const int py = y & 1;
