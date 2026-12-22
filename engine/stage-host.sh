@@ -53,7 +53,7 @@ The full corresponding source is the SpektraLab repository at the commit
 this build was made from.
 
 Bundled third-party components:
-  LibRaw 0.22 series   LGPL-2.1, statically linked; source: github.com/elic6699/
+  LibRaw 0.23.0-Snapshot202611   LGPL-2.1, statically linked; source: github.com/elic6699/
                        LibRaw, and engine/setup-libraw.sh fetches the exact
                        pinned commit tree.
   stb_image, stb_image_write, stb_truetype   public domain / MIT (stb-LICENSE.txt)

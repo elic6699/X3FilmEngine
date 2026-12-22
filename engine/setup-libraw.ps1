@@ -7,14 +7,14 @@ param([string]$DependencyDirectory = (Join-Path $PSScriptRoot '..\..\deps'))
 $ErrorActionPreference = 'Stop'
 $DependencyDirectory = [IO.Path]::GetFullPath($DependencyDirectory)
 New-Item -ItemType Directory -Path $DependencyDirectory -Force | Out-Null
-# The fork carries upstream LibRaw 0.22.x plus the project's own patches. The
-# commit is pinned, not the branch: master moves and would silently change RAW
-# decode between builds.
-$commit = 'e419de08001de28ae6988ecb22df47e52b9c5eaa'
+# The fork carries upstream LibRaw 0.23.0-Snapshot202611 (including Nikon HE/HE*,
+# Sony ARW6, new 2026 cameras, and 0.22.3+ bugfixes). The commit is pinned, not
+# the branch: master moves and would silently change RAW decode between builds.
+$commit = '2dba47617082c23ac149d4840457c468f0f5e632'
 $archive = Join-Path $DependencyDirectory "LibRaw-$commit.zip"
-$source = Join-Path $DependencyDirectory 'LibRaw-e419de0'
+$source = Join-Path $DependencyDirectory 'LibRaw-2dba476'
 $url = "https://codeload.github.com/elic6699/LibRaw/zip/$commit"
-$expected = 'edd6198eb16e347645e8d967c9d6f83226ae8b65ca6e9862196f61db9d9c8506'
+$expected = 'c708dee0419c81a9a41526ea354a9542470fe28978e6427681b8b48df27076ec'
 if (-not (Test-Path -LiteralPath $archive)) {
     Invoke-WebRequest -Uri $url -OutFile "$archive.partial"
     Move-Item -LiteralPath "$archive.partial" -Destination $archive -Force

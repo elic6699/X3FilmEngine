@@ -32,16 +32,16 @@ deps="${1:-$here/../build/deps}"
 mkdir -p "$deps"
 deps="$(cd "$deps" && pwd)"
 
-# The fork carries upstream LibRaw 0.22.x plus the project's own patches. The
-# commit is pinned, not the branch: master moves and would silently change RAW
-# decode between builds.
+# The fork carries upstream LibRaw 0.23.0-Snapshot202611 (including Nikon HE/HE*,
+# Sony ARW6, new 2026 cameras, and 0.22.3+ bugfixes). The commit is pinned, not
+# the branch: master moves and would silently change RAW decode between builds.
 repo="https://github.com/elic6699/LibRaw.git"
-commit=e419de08001de28ae6988ecb22df47e52b9c5eaa
-tree=0438e628aff29655551d6c56bae97d1274af9f1e
-archive_sha256=edd6198eb16e347645e8d967c9d6f83226ae8b65ca6e9862196f61db9d9c8506
+commit=2dba47617082c23ac149d4840457c468f0f5e632
+tree=378c53abb2aa6f43c75b670c32bd0bf8adf9361e
+archive_sha256=c708dee0419c81a9a41526ea354a9542470fe28978e6427681b8b48df27076ec
 url="https://codeload.github.com/elic6699/LibRaw/zip/$commit"
 archive="$deps/LibRaw-$commit.zip"
-dirname=LibRaw-e419de0                # stable, short; see libraw-source.path
+dirname=LibRaw-2dba476                # stable, short; see libraw-source.path
 source="$deps/$dirname"
 
 verify_git_tree() {   # $1 = a checkout; succeeds only on the pinned commit+tree, clean
