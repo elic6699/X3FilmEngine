@@ -651,26 +651,43 @@ bool Pipeline::exposure_sample_y(const Image& in, bool stride, std::vector<doubl
     // (AGENTS.md trap 10).
     const uint32_t n = std::max(in.h, in.w);
     const uint32_t step = (stride && n > 256) ? uint32_t(std::ceil(double(n) / 256.0)) : 1u;
-    Image small;
-    small.h = (in.h + step - 1) / step;
-    small.w = (in.w + step - 1) / step;
-    small.c = 3;
-    small.buf = gpu_->alloc(small.bytes(), error);
-    if (!small.buf) return false;
-    const uint32_t meta[4] = {in.w, small.h, small.w, step};
-    if (!gpu_->dispatch("spk_stride_sample",
-                        {gpu::Arg::buf(in.buf), gpu::Arg::inline_bytes(meta, 4), gpu::Arg::buf(small.buf)},
-                        small.pixels(), error)) return false;
-    std::vector<float> host;
-    if (!read_back(small, host, error)) return false;
+
+    Image target = in;
+    if (step > 1u) {
+        Image small;
+        small.h = (in.h + step - 1) / step;
+        small.w = (in.w + step - 1) / step;
+        small.c = 3;
+        small.buf = gpu_->alloc(small.bytes(), error);
+        if (!small.buf) return false;
+        const uint32_t meta[4] = {in.w, small.h, small.w, step};
+        if (!gpu_->dispatch("spk_stride_sample",
+                            {gpu::Arg::buf(in.buf), gpu::Arg::inline_bytes(meta, 4), gpu::Arg::buf(small.buf)},
+                            small.pixels(), error)) return false;
+        target = small;
+    }
+
+    if (!gpu_->flush(error)) return false;
+    std::vector<float> host_buf;
+    const float* host = static_cast<const float*>(gpu_->contents(target.buf.get()));
+    if (!host) {
+        host_buf.resize(target.elements());
+        if (!gpu_->read(target.buf.get(), 0, host_buf.data(), target.bytes(), error)) return false;
+        host = host_buf.data();
+    }
 
     // `autoexposure._luminance_y`: the Y row of RGB->XYZ, no adaptation.
-    sh = small.h; sw = small.w;
-    Y.assign(size_t(sh) * size_t(sw), 0.0);
-    for (size_t i = 0; i < size_t(sh) * size_t(sw); ++i)
-        Y[i] = rgb_to_xyz_ae_.m[1][0] * double(host[3 * i]) +
-               rgb_to_xyz_ae_.m[1][1] * double(host[3 * i + 1]) +
-               rgb_to_xyz_ae_.m[1][2] * double(host[3 * i + 2]);
+    sh = target.h; sw = target.w;
+    const size_t npix = size_t(sh) * size_t(sw);
+    Y.resize(npix);
+    const double ry = rgb_to_xyz_ae_.m[1][0];
+    const double gy = rgb_to_xyz_ae_.m[1][1];
+    const double by = rgb_to_xyz_ae_.m[1][2];
+    double* y_out = Y.data();
+    for (size_t i = 0; i < npix; ++i) {
+        const float* p = host + 3 * i;
+        y_out[i] = ry * double(p[0]) + gy * double(p[1]) + by * double(p[2]);
+    }
     return true;
 }
 
@@ -683,26 +700,45 @@ bool Pipeline::legacy_exposure_ev(const std::vector<double>& Y, uint32_t sh, uin
         exposure = (sum / double(Y.size())) / kMidgray;
     } else if (method == "median") {
         std::vector<double> sorted = Y;
-        std::sort(sorted.begin(), sorted.end());
         const size_t m = sorted.size();
-        const double median = m % 2 ? sorted[m / 2] : 0.5 * (sorted[m / 2 - 1] + sorted[m / 2]);
+        const size_t mid = m / 2;
+        std::nth_element(sorted.begin(), sorted.begin() + mid, sorted.end());
+        double median = sorted[mid];
+        if (m % 2 == 0) {
+            const double lo = *std::max_element(sorted.begin(), sorted.begin() + mid);
+            median = 0.5 * (lo + median);
+        }
         exposure = median / kMidgray;
     } else if (method == "center_weighted") {
         // center_weighted: a Gaussian falloff from the centre, sigma 0.2 of
-        // the long edge, normalised to sum 1.
+        // the long edge, normalised to sum 1. Separable: exp(-(x^2+y^2)/(2s^2))
+        // = wy[i] * wx[j].
         const double m_edge = double(std::max(sh, sw));
         const double norm_h = double(sh) / m_edge, norm_w = double(sw) / m_edge;
         constexpr double sigma = 0.2;
-        std::vector<double> xs(sw), ys(sh);
-        for (size_t j = 0; j < sw; ++j) xs[j] = (double(j) / double(sw) - 0.5) * norm_w;
-        for (size_t i = 0; i < sh; ++i) ys[i] = (double(i) / double(sh) - 0.5) * norm_h;
+        const double inv2s2 = 1.0 / (2.0 * sigma * sigma);
+        std::vector<double> wx(sw), wy(sh);
+        for (size_t j = 0; j < sw; ++j) {
+            const double x = (double(j) / double(sw) - 0.5) * norm_w;
+            wx[j] = std::exp(-(x * x) * inv2s2);
+        }
+        for (size_t i = 0; i < sh; ++i) {
+            const double y = (double(i) / double(sh) - 0.5) * norm_h;
+            wy[i] = std::exp(-(y * y) * inv2s2);
+        }
         double mass = 0.0, weighted = 0.0;
-        for (size_t i = 0; i < sh; ++i)
+        for (size_t i = 0; i < sh; ++i) {
+            const double wyi = wy[i];
+            const double* row = Y.data() + i * sw;
+            double row_mass = 0.0, row_weighted = 0.0;
             for (size_t j = 0; j < sw; ++j) {
-                const double w = std::exp(-(xs[j] * xs[j] + ys[i] * ys[i]) / (2.0 * sigma * sigma));
-                mass += w;
-                weighted += Y[i * sw + j] * w;
+                const double w = wyi * wx[j];
+                row_mass += w;
+                row_weighted += row[j] * w;
             }
+            mass += row_mass;
+            weighted += row_weighted;
+        }
         exposure = (weighted / mass) / kMidgray;
     } else {
         // Unreachable through the wire (`validate_delta` rejects a name this
@@ -753,51 +789,85 @@ ExposureEvs Pipeline::exposure_evs_from(const std::vector<double>& raw, uint32_t
     // integer division**. Computing `q/100 * (n-1)` in floating point is the
     // trap this avoids: 0.01 and 0.995 are not representable, and either can
     // land one rank low, which the Python side will not do.
+    // Partition incrementally since k1 <= k5 <= k99 <= k995.
     std::vector<double> sorted = y;
-    auto rank = [&](int q10) {
-        const size_t k = (size_t(q10) * (n - 1)) / 1000u;
-        std::nth_element(sorted.begin(), sorted.begin() + k, sorted.end());
+    auto rank_in = [&](size_t lo, size_t k, size_t hi) {
+        std::nth_element(sorted.begin() + lo, sorted.begin() + k, sorted.begin() + hi);
         return sorted[k];
     };
-    const double p1 = rank(10), p5 = rank(50), p99 = rank(990);
-    double p995 = rank(995);
+    const size_t k1   = (10u  * (n - 1)) / 1000u;
+    const size_t k5   = (50u  * (n - 1)) / 1000u;
+    const size_t k99  = (990u * (n - 1)) / 1000u;
+    const size_t k995 = (995u * (n - 1)) / 1000u;
+    const double p1  = rank_in(0, k1, n);
+    const double p5  = (k5 > k1)   ? rank_in(k1 + 1, k5, n)   : sorted[k5];
+    const double p99 = (k99 > k5)  ? rank_in(k5 + 1, k99, n)  : sorted[k99];
+    double p995      = (k995 > k99)? rank_in(k99 + 1, k995, n): sorted[k995];
+
+    // Also resolve `median` from the already-partitioned `sorted` buffer so
+    // `measure_meter_evs` does not allocate and sort a second full-frame array.
+    const size_t k50 = n / 2;
+    const size_t med_lo = (k50 > k5) ? (k5 + 1) : 0;
+    const size_t med_hi = (k50 < k99) ? k99 : n;
+    std::nth_element(sorted.begin() + med_lo, sorted.begin() + k50, sorted.begin() + med_hi);
+    double med_val = sorted[k50];
+    if (n % 2 == 0) {
+        const double prev_max = (k50 > med_lo)
+            ? *std::max_element(sorted.begin() + med_lo, sorted.begin() + k50)
+            : sorted[k50 - 1];
+        med_val = 0.5 * (prev_max + med_val);
+    }
+
     // Scene-linear latitude sideband (X3Lumina, 2026-11-11). The 16-bit wire
     // cannot carry >1, so a frame whose highlights were clipped arrives with
     // p995 <= 1 and RFC-015's protect threshold (kMidgray*2^2.5 = 1.041) can
     // never fire. A caller holding the unclipped float frame sends its own Y
-    // P99.5 here. The four rank() calls above -- and the nth_element state
-    // they leave in `sorted` -- are deliberately untouched: with the default
-    // -1 this function is bit-for-bit what it always was.
+    // P99.5 here.
     if (p995_override >= 0.0) p995 = p995_override;
 
     ExposureEvs out;
-    // The trim set: P(1)..P(99) inclusive, by rank. The log mean is what a
-    // mid-grey in *stops* means, so it is hardly moved by a small bright
-    // region and only needs the trim for the near-black one (RFC-015 §2.2).
-    double ln_sum = 0.0;
-    size_t count = 0;
-    for (size_t i = 0; i < n; ++i)
-        if (y[i] >= p1 && y[i] <= p99) { ln_sum += std::log(y[i]); ++count; }
-    out.balanced = -std::log2(std::exp(ln_sum / double(count)) / kMidgray);
-
-    // `center` is the same statistic through today's centre-weighted grid:
-    // the weights move *where* the mean is taken, not what is trimmed, and
-    // they are the same xs/ys and sigma `center_weighted` uses.
+    // Separable Gaussian weights for `center` and `center_weighted`, evaluated
+    // once per axis instead of once per pixel.
     const double m_edge = double(std::max(sh, sw));
     const double norm_h = double(sh) / m_edge, norm_w = double(sw) / m_edge;
     constexpr double sigma = 0.2;
-    std::vector<double> xs(sw), ys(sh);
-    for (size_t j = 0; j < sw; ++j) xs[j] = (double(j) / double(sw) - 0.5) * norm_w;
-    for (size_t i = 0; i < sh; ++i) ys[i] = (double(i) / double(sh) - 0.5) * norm_h;
+    const double inv2s2 = 1.0 / (2.0 * sigma * sigma);
+    std::vector<double> wx(sw), wy(sh);
+    for (size_t j = 0; j < sw; ++j) {
+        const double x = (double(j) / double(sw) - 0.5) * norm_w;
+        wx[j] = std::exp(-(x * x) * inv2s2);
+    }
+    for (size_t i = 0; i < sh; ++i) {
+        const double yi = (double(i) / double(sh) - 0.5) * norm_h;
+        wy[i] = std::exp(-(yi * yi) * inv2s2);
+    }
+
+    // Single pass computing `balanced`, `center`, `average`, and `center_weighted`
+    // together (one `std::log` per in-trim pixel, zero per-pixel `std::exp`).
+    double ln_sum = 0.0;
+    size_t count = 0;
     double mass = 0.0, weighted = 0.0;
-    for (size_t i = 0; i < sh; ++i)
+    double avg_sum = 0.0;
+    double cw_mass = 0.0, cw_weighted = 0.0;
+    for (size_t i = 0; i < sh; ++i) {
+        const double wyi = wy[i];
+        const double* row = y.data() + i * sw;
         for (size_t j = 0; j < sw; ++j) {
-            const double v = y[i * sw + j];
-            if (v < p1 || v > p99) continue;
-            const double w = std::exp(-(xs[j] * xs[j] + ys[i] * ys[i]) / (2.0 * sigma * sigma));
-            mass += w;
-            weighted += std::log(v) * w;
+            const double v = row[j];
+            const double w = wyi * wx[j];
+            avg_sum += v;
+            cw_mass += w;
+            cw_weighted += v * w;
+            if (v >= p1 && v <= p99) {
+                const double lv = std::log(v);
+                ln_sum += lv;
+                ++count;
+                mass += w;
+                weighted += lv * w;
+            }
         }
+    }
+    out.balanced = -std::log2(std::exp(ln_sum / double(count)) / kMidgray);
     out.center = -std::log2(std::exp(weighted / mass) / kMidgray);
 
     // The protect modes are **bounds on balanced, not meters of their own**:
@@ -811,6 +881,14 @@ ExposureEvs Pipeline::exposure_evs_from(const std::vector<double>& raw, uint32_t
     out.protect_shadows = std::clamp(
         std::log2(kMidgray * std::pow(2.0, -kProtectShadowsStops) / p5),
         out.balanced, out.balanced + kProtectShadowsClampEv);
+
+    auto finite_ev = [](double exp_val) {
+        const double ev = -std::log2(exp_val);
+        return std::isfinite(ev) ? ev : 0.0;
+    };
+    out.average = finite_ev((avg_sum / double(n)) / kMidgray);
+    out.center_weighted = finite_ev((cw_weighted / cw_mass) / kMidgray);
+    out.median = finite_ev(med_val / kMidgray);
     return out;
 }
 
@@ -869,14 +947,13 @@ bool Pipeline::measure_meter_evs(const Image& in, ExposureEvs& out, std::string&
     if (!ok) return false;
 
     // The whole image, not a stride: this is metered once per frame.
+    // `exposure_evs_from` computes all seven methods in a single pass.
     std::vector<double> Y;
     uint32_t sh = 0, sw = 0;
     if (!exposure_sample_y(framed, /*stride=*/false, Y, sh, sw, error)) return false;
     meter_clamp_display_white(Y);
     out = exposure_evs_from(Y, sh, sw, params_.camera.scene_linear_p995);
-    return legacy_exposure_ev(Y, sh, sw, "center_weighted", out.center_weighted, error) &&
-           legacy_exposure_ev(Y, sh, sw, "average", out.average, error) &&
-           legacy_exposure_ev(Y, sh, sw, "median", out.median, error);
+    return true;
 }
 
 bool Pipeline::node_auto_exposure(const Image& in, Image& out, std::string& error) {

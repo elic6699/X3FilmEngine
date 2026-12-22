@@ -202,6 +202,12 @@ spk_session* spk_open(spk_engine* engine, const spk_image* input,
 spk_session* spk_open_device(spk_engine* engine, const spk_device_image* input,
                              const char* params_delta_json, char** out_json);
 
+/* Replace the session's source pixels in-place when dimensions match.
+ * Keeps the Pipeline and GPU buffer pool warm (no trim_pool), invalidating
+ * cached tier negatives, auto-exposure meter, and scene-latitude stats.
+ * Fails with SPK_ERR_USER if width/height differ from the open session. */
+spk_status spk_update_source(spk_session* session, const spk_image* input);
+
 /* X3Lumina tier-2 (2026-11-11): a SECOND frame for the same session, holding
  * the unclipped scene-linear pixels that `spk_open`'s [0,1] wire could not
  * carry. Tightly packed float32 RGB, row-major, in the same linear ProPhoto
@@ -260,6 +266,15 @@ spk_status spk_overscan_geometry(spk_session* session, char** out_json);
 /* Tiers are the three API-SPEC §6 names: "live", "preview", "full". */
 spk_status spk_reprint(spk_session* session, const char* tier, spk_result* out);
 spk_status spk_render(spk_session* session, const char* tier, spk_result* out);
+
+/* Render (or reprint when use_reprint != 0) and apply the output colour-space
+ * transform (CAT02 matrix + CAM16-UCS gamut compression + target CCTF encode)
+ * on the GPU directly on the float32 frame before materialising RGBA16.
+ * When dst_color_space is NULL, empty, or matches the session's working output
+ * space, no extra transform is applied. */
+spk_status spk_render_to_space(spk_session* session, const char* tier,
+                               int32_t use_reprint, const char* dst_color_space,
+                               spk_result* out);
 
 /* --- the baked print+scan LUTs ----------------------------------------
  *

@@ -399,9 +399,17 @@ void package_pixels(const spk_result& r, const std::string& source_space, const 
     image.set("width", number(w));
     image.set("height", number(h));
     image.set("format", str(format));
-    if (format == "rgba16" && display.empty()) {
+
+    std::string target;
+    if (!display.empty()) {
+        target = engine_space_name(display);
+        if (target.empty()) throw HostError{"bad_request", "display must be srgb, display-p3 or prophoto"};
+    }
+    const bool already_in_target = display.empty() || target == source_space;
+
+    if (format == "rgba16" && already_in_target) {
         const size_t total_bytes = size_t(w) * h * 8;
-        image.set("color_space", str(source_space));
+        image.set("color_space", str(display.empty() ? source_space : target));
         image.set("row_bytes", number(double(w) * 8));
 #if !defined(_WIN32) && defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
         if (!out_shm.empty() && stride == w && total_bytes > 0 && write_posix_shm(out_shm, r.rgba16, total_bytes)) {
@@ -428,8 +436,23 @@ void package_pixels(const spk_result& r, const std::string& source_space, const 
 #endif
         return;
     }
-    const std::string target = engine_space_name(display);
-    if (target.empty()) throw HostError{"bad_request", "display must be srgb, display-p3 or prophoto"};
+    if (format == "rgba8" && already_in_target) {
+        const size_t total_bytes = size_t(w) * h * 4;
+        payload.resize(total_bytes);
+        for (uint32_t y = 0; y < h; ++y) {
+            const uint16_t* row = r.rgba16 + size_t(y) * stride * 4;
+            uint8_t* out = &payload[size_t(y) * w * 4];
+            for (uint32_t x = 0; x < w; ++x) {
+                out[size_t(x) * 4 + 0] = uint8_t((uint32_t(row[size_t(x) * 4 + 0]) * 255u + 32767u) / 65535u);
+                out[size_t(x) * 4 + 1] = uint8_t((uint32_t(row[size_t(x) * 4 + 1]) * 255u + 32767u) / 65535u);
+                out[size_t(x) * 4 + 2] = uint8_t((uint32_t(row[size_t(x) * 4 + 2]) * 255u + 32767u) / 65535u);
+                out[size_t(x) * 4 + 3] = 255u;
+            }
+        }
+        image.set("row_bytes", number(double(w) * 4));
+        image.set("color_space", str(target));
+        return;
+    }
     const OutputTransform& t = transform(source_space, target);
     std::vector<float> lin;
     t.to_linear(r.rgba16, w, h, stride, lin);
@@ -518,7 +541,7 @@ Json m_hello(const Request&) {
     r.set("capabilities", std::move(caps));
     Json methods = Json::array();
     for (const char* m : {"hello", "ping", "shutdown", "params_schema", "print_lut_catalog", "memory_report",
-                          "probe", "thumbnail", "decode_raw_frame", "open", "open_pixels", "set_scene_frame", "redecode", "close", "set_params",
+                          "probe", "thumbnail", "decode_raw_frame", "open", "open_pixels", "update_pixels", "set_scene_frame", "redecode", "close", "set_params",
                           "get_params", "solve", "render",
                           "scene_latitude", "overscan_geometry", "preview_stock_lut", "cancel", "progress",
                           "export_image", "export_cube", "export_di", "write_image"})
@@ -853,6 +876,89 @@ Json m_open_pixels(const Request& q) {
     return open_reply(*s, d, opened, open_ms);
 }
 
+// In-place source pixel update on an open session (same width/height).
+// Keeps Pipeline, params, and the GPU buffer pool warm across upstream RAW slider drags.
+Json m_update_pixels(const Request& q) {
+    auto s = find_session(q.params);
+    const int w = q.params.at("width").as_int(0);
+    const int h = q.params.at("height").as_int(0);
+    const std::string format = q.params.has("format") ? q.params.at("format").as_string() : "rgb16le";
+    const std::string space = q.params.has("space") ? q.params.at("space").as_string() : "linear_prophoto";
+    if (w <= 0 || h <= 0 || uint32_t(w) != s->width || uint32_t(h) != s->height)
+        throw HostError{"bad_request", "update_pixels: dimensions must match session"};
+    const bool f32 = (format == "rgb32f");
+    if (!f32 && format != "rgb16le")
+        throw HostError{"unsupported", "update_pixels: only formats 'rgb16le' and 'rgb32f' are supported"};
+    if (space != "linear_prophoto")
+        throw HostError{"unsupported", "update_pixels: only space 'linear_prophoto' is supported"};
+    const size_t expect = size_t(w) * size_t(h) * 3 * (f32 ? 4 : 2);
+
+    ShmReadMapping shm;
+    const uint8_t* src = shm.resolve(q, expect, "update_pixels");
+
+    const auto t0 = Clock::now();
+    std::vector<float> tmp_rgb;
+    const float* rgb_ptr = nullptr;
+    if (f32) {
+#if defined(_WIN32) || (defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+        if ((reinterpret_cast<size_t>(src) % alignof(float)) == 0) {
+            rgb_ptr = reinterpret_cast<const float*>(src);
+        } else {
+            tmp_rgb.resize(size_t(w) * size_t(h) * 3);
+            std::memcpy(tmp_rgb.data(), src, expect);
+            rgb_ptr = tmp_rgb.data();
+        }
+#else
+        tmp_rgb.resize(size_t(w) * size_t(h) * 3);
+        for (size_t i = 0; i < tmp_rgb.size(); ++i) {
+            const uint32_t bits = uint32_t(src[4 * i]) | uint32_t(src[4 * i + 1]) << 8 |
+                                  uint32_t(src[4 * i + 2]) << 16 | uint32_t(src[4 * i + 3]) << 24;
+            std::memcpy(&tmp_rgb[i], &bits, 4);
+        }
+        rgb_ptr = tmp_rgb.data();
+#endif
+    } else {
+        tmp_rgb.resize(size_t(w) * size_t(h) * 3);
+        for (size_t i = 0; i < tmp_rgb.size(); ++i) {
+            const uint16_t u = uint16_t(src[2 * i]) | uint16_t(src[2 * i + 1]) << 8;
+            tmp_rgb[i] = float(u);
+        }
+        codes_to_linear_prophoto(linear_prophoto_space(), tmp_rgb, 65536);
+        rgb_ptr = tmp_rgb.data();
+    }
+    const double ingest_ms = ms_since(t0);
+
+    const auto t1 = Clock::now();
+    spk_image image{rgb_ptr, uint32_t(w), uint32_t(h), 3};
+    const spk_status st = spk_update_source(s->handle, &image);
+    if (st != SPK_OK) engine_fail(st, "update_pixels");
+    const double update_ms = ms_since(t1);
+
+    Json r = Json::object();
+    r.set("session", str(s->id));
+    r.set("width", number(w));
+    r.set("height", number(h));
+    if (q.params.has("delta") && q.params.at("delta").is_object()) {
+        const Json& delta = q.params.at("delta");
+        if (!delta.fields().empty()) {
+            char* reply = nullptr;
+            const spk_status pst = spk_set_params(s->handle, delta.dump().c_str(), &reply);
+            if (pst != SPK_OK) { if (reply) spk_string_free(reply); engine_fail(pst, "update_pixels set_params"); }
+            Json out = take_json(reply);
+            s->output_space = output_space_of(out.at("params"));
+            r.set("params", out.at("params"));
+        }
+    }
+    Json timings = Json::object();
+    timings.set("ingest", number(ingest_ms));
+    timings.set("update", number(update_ms));
+    r.set("timings_ms", std::move(timings));
+    log_line(2, "update_pixels " + s->id + " " + std::to_string(w) + "x" + std::to_string(h) +
+                    " ingest " + std::to_string(int(ingest_ms)) + " ms, update " +
+                    std::to_string(int(update_ms)) + " ms");
+    return r;
+}
+
 // R2: decode the session's file again with other decode settings, keeping its
 // id and its params. The engine session is replaced (a new source means a new
 // negative); on any failure the old one is untouched.
@@ -973,22 +1079,24 @@ Json m_render(const Request& q, std::vector<uint8_t>& payload) {
     const std::string tier = tier_of(q.params, "preview");
     const bool want_reprint = q.params.at("reprint").as_bool(false);
     const std::string progress_id = optional_string(q.params, "progress_id");
+    const std::string format = optional_string(q.params, "format", "rgba8");
+    std::string display = optional_string(q.params, "display");
+    if (format != "rgba8" && format != "rgba16") throw HostError{"bad_request", "format must be rgba8 or rgba16"};
+    if (format == "rgba8" && display.empty()) display = "srgb";
+    std::string target;
+    if (!display.empty()) {
+        target = engine_space_name(display);
+        if (target.empty()) throw HostError{"bad_request", "display must be srgb, display-p3 or prophoto"};
+    }
     Running running(s->id, progress_id);
     progress_event(*s, progress_id, 0.0, "render");
     const auto t0 = Clock::now();
     Result result;
-    bool reprinted = false;
-    spk_status st = SPK_ERR_USER;
-    if (want_reprint) {
-        st = spk_reprint(s->handle, tier.c_str(), &result.r);
-        reprinted = st == SPK_OK;
-        if (st == SPK_ERR_CANCELLED) engine_fail(st, "reprint");
-    }
-    if (!reprinted) {
-        result.r = spk_result{};
-        st = spk_render(s->handle, tier.c_str(), &result.r);
-        if (st != SPK_OK) engine_fail(st, "render");
-    }
+    const spk_status st = spk_render_to_space(
+        s->handle, tier.c_str(), want_reprint ? 1 : 0,
+        target.empty() ? nullptr : target.c_str(), &result.r);
+    if (st != SPK_OK) engine_fail(st, want_reprint ? "reprint" : "render");
+    const bool reprinted = want_reprint && (result.r.negative_was_cached != 0);
     const double render_ms = ms_since(t0);
     progress_event(*s, progress_id, 0.9, "transform");
     const auto t1 = Clock::now();
@@ -996,7 +1104,8 @@ Json m_render(const Request& q, std::vector<uint8_t>& payload) {
     const std::string out_shm = optional_string(q.params, "out_shm");
     bool wrote_shm = false;
     size_t shm_bytes = 0;
-    package_pixels(result.r, s->output_space, q.params, image, payload, out_shm, &wrote_shm, &shm_bytes);
+    const std::string& result_space = target.empty() ? s->output_space : target;
+    package_pixels(result.r, result_space, q.params, image, payload, out_shm, &wrote_shm, &shm_bytes);
     Json r = Json::object();
     r.set("image", std::move(image));
     if (wrote_shm) {
@@ -1281,6 +1390,7 @@ void dispatch(const Request& q) {
     }
     else if (m == "open") result = m_open(q);
     else if (m == "open_pixels") result = m_open_pixels(q);
+    else if (m == "update_pixels") result = m_update_pixels(q);
     else if (m == "set_scene_frame") result = m_set_scene_frame(q);
     else if (m == "close") result = m_close(q);
     else if (m == "redecode") result = m_redecode(q);

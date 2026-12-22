@@ -8,12 +8,14 @@ EXPORTS
     spk_warm_up
     spk_open
     spk_open_device
+    spk_update_source
     spk_set_scene_frame
     spk_set_params
     spk_get_params
     spk_solve
     spk_reprint
     spk_render
+    spk_render_to_space
     spk_print_lut_catalog
     spk_print_lut_table
     spk_preview_stock_lut
