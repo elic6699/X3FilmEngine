@@ -35,6 +35,7 @@ bool libraw_ok(int status, const char* stage, std::string& error) {
 }
 
 bool supported_compression(LibRaw& raw, std::string& error) {
+#if !defined(LIBRAW_VERSION) || (LIBRAW_VERSION < LIBRAW_MAKE_VERSION(0, 23, 0))
     const char* decoder = raw.unpack_function_name();
     if (decoder && std::strstr(decoder, "nikon_he_load_raw") != nullptr) {
         const auto& model = raw.imgdata.idata.model;
@@ -45,6 +46,10 @@ bool supported_compression(LibRaw& raw, std::string& error) {
             "; use a lossless-compressed NEF or externally converted RAW DNG";
         return false;
     }
+#else
+    (void)raw;
+    (void)error;
+#endif
     return true;
 }
 
