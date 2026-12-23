@@ -114,6 +114,31 @@ string(REPLACE "${_spk_placeholder}"
 # 根目录做 include 路径，改成自根目录起算即可。
 string(REPLACE "#include \"../../internal/dcraw_defs.h\""
     "#include \"internal/dcraw_defs.h\"" _spk_dng_text "${_spk_dng_text}")
+# Lossless JPEG DNG（Compression = 7，含 16-bit LinearRaw 扫描件）：LibRaw 原生
+# lossless_dng_load_raw() 单线程逐 tile 解码，7728 个 tile 的 176 MP 文件要 ~14 s。
+# 同样只在构建副本里把整个函数体换成并行实现（见 spk_libraw_lossless_dng_load_raw.inc）。
+set(_spk_lossless_start [=[void LibRaw::lossless_dng_load_raw()
+{
+  unsigned trow = 0, tcol = 0, jwide, jrow, jcol, row, col, i, j;]=])
+set(_spk_lossless_end [=[    ljpeg_end(&jh);
+  }
+  shot_select = ss;
+}]=])
+string(FIND "${_spk_dng_text}" "${_spk_lossless_start}" _spk_lossless_at)
+string(FIND "${_spk_dng_text}" "${_spk_lossless_end}" _spk_lossless_end_at)
+if(_spk_lossless_at EQUAL -1 OR _spk_lossless_end_at EQUAL -1 OR NOT _spk_lossless_end_at GREATER _spk_lossless_at)
+    message(FATAL_ERROR
+        "LibRaw ${SPEKTRALAB_LIBRAW_SOURCE}: lossless_dng_load_raw() no longer matches\n"
+        "the expected source block, so the parallel lossless DNG patch cannot be applied.\n"
+        "Re-check engine/third_party/libraw_jxl/spk_libraw_lossless_dng_load_raw.inc.")
+endif()
+string(LENGTH "${_spk_lossless_start}" _spk_lossless_start_len)
+string(LENGTH "${_spk_lossless_end}" _spk_lossless_end_len)
+math(EXPR _spk_lossless_replace_end "${_spk_lossless_end_at} + ${_spk_lossless_end_len}")
+string(SUBSTRING "${_spk_dng_text}" 0 ${_spk_lossless_at} _spk_lossless_prefix)
+string(SUBSTRING "${_spk_dng_text}" ${_spk_lossless_replace_end} -1 _spk_lossless_suffix)
+set(_spk_dng_text
+    "${_spk_lossless_prefix}#include \"spk_libraw_lossless_dng_load_raw.inc\"${_spk_lossless_suffix}")
 set(_spk_dng_patched "${CMAKE_CURRENT_BINARY_DIR}/generated/libraw/dng.cpp")
 file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/generated/libraw")
 file(WRITE "${_spk_dng_patched}" "${_spk_dng_text}")

@@ -803,6 +803,16 @@ bool decode_raw_headroom(const std::filesystem::path& source,
             }
         }
         if (!supported_compression(*raw, error)) return false;
+        /* LinearRaw / non-Bayer sources are rejected by supported_headroom_source()
+         * after unpack(), but the shell asks for float_opposed (headroom) first and
+         * falls back to compatible16 on the error.  The 176 MP lossy DNG paid a
+         * full 14 s unpack twice because of that.  filters/colors are already
+         * known from open_file(), so fail fast before touching pixel data. */
+        if (raw->imgdata.idata.filters <= 1000 || raw->imgdata.idata.colors != 3) {
+            error = "RAW headroom: only conventional three-colour Bayer RAW with unapplied "
+                    "as-shot WB and square pixels is supported; use compatible16 for this source";
+            return false;
+        }
 
         start = Clock::now();
         const int unpack_status = raw->unpack();

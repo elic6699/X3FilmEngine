@@ -399,6 +399,22 @@ Json m_probe(const Request& q) {
     return r;
 }
 
+/* Thumbnail memoisation.  CmdJpeg asks for long_edge=1600 on every select and
+ * every sub-frame switch.  A RAW whose embedded preview is smaller than the
+ * 75% rule falls back to a full LibRaw decode (the 176 MP scanner DNG takes
+ * ~18 s per call), so the same pixels were decoded over and over in a row.
+ * Cache the finished RGBA8 thumbnail by path + size + mtime + long_edge and
+ * keep it small (<= 16 entries / 64 MB); the returned payload is byte-identical
+ * to the uncached path (source field included). */
+struct ThumbCacheEntry {
+    std::string key;
+    Rgba8 value;
+    std::string source;
+    size_t bytes = 0;
+};
+static std::mutex g_thumbCacheMu;
+static std::vector<std::shared_ptr<ThumbCacheEntry>> g_thumbCache;
+
 Json m_thumbnail(const Request& q, std::vector<uint8_t>& payload) {
     const fs::path path = utf8_path(require_string(q.params, "path"));
     const uint32_t long_edge = uint32_t(std::max(1, q.params.at("long_edge").as_int(256)));
@@ -406,6 +422,36 @@ Json m_thumbnail(const Request& q, std::vector<uint8_t>& payload) {
     std::string source, error;
     std::error_code ec;
     if (!fs::exists(path, ec)) throw HostError{"not_found", "not found: " + path_utf8(path)};
+    const uint64_t fsize = fs::is_regular_file(path, ec) ? uint64_t(fs::file_size(path, ec)) : 0;
+    const uint64_t fmtime = ec ? 0 : uint64_t(fs::last_write_time(path, ec).time_since_epoch().count());
+    const std::string cacheKey = path_utf8(path) + "|" + std::to_string(long_edge) +
+                                 "|" + std::to_string(fsize) + "|" + std::to_string(fmtime);
+    if (fsize > 0) {
+        std::lock_guard<std::mutex> lock(g_thumbCacheMu);
+        for (size_t i = 0; i < g_thumbCache.size(); ++i) {
+            const auto& e = g_thumbCache[i];
+            if (e->key != cacheKey) continue;
+            t = e->value;
+            source = e->source;
+            if (i != 0) {
+                auto hit = e;
+                g_thumbCache.erase(g_thumbCache.begin() + (std::ptrdiff_t)i);
+                g_thumbCache.insert(g_thumbCache.begin(), std::move(hit));
+            }
+            Json image = Json::object();
+            image.set("width", number(t.width));
+            image.set("height", number(t.height));
+            image.set("format", str("rgba8"));
+            image.set("color_space", str("sRGB"));
+            image.set("row_bytes", number(double(t.width) * 4));
+            Json r = Json::object();
+            r.set("image", std::move(image));
+            r.set("source", str(source));
+            r.set("orientation_applied", Json(true));
+            payload = std::move(t.rgba);
+            return r;
+        }
+    }
     if (!thumbnail(path, long_edge, t, source, error)) throw HostError{"decode_failed", error};
     Json image = Json::object();
     image.set("width", number(t.width));
@@ -417,6 +463,24 @@ Json m_thumbnail(const Request& q, std::vector<uint8_t>& payload) {
     r.set("image", std::move(image));
     r.set("source", str(source));
     r.set("orientation_applied", Json(true));
+    if (fsize > 0) {
+        auto entry = std::make_shared<ThumbCacheEntry>();
+        entry->key = cacheKey;
+        entry->value = t;
+        entry->source = source;
+        entry->bytes = t.rgba.size();
+        std::lock_guard<std::mutex> lock(g_thumbCacheMu);
+        g_thumbCache.insert(g_thumbCache.begin(), std::move(entry));
+        size_t total = 0;
+        for (size_t i = 0; i < g_thumbCache.size();) {
+            total += g_thumbCache[i]->bytes;
+            if (i >= 16 || total > (size_t(64) << 20)) {
+                g_thumbCache.resize(i);
+                break;
+            }
+            ++i;
+        }
+    }
     payload = std::move(t.rgba);
     return r;
 }
