@@ -8,10 +8,10 @@
 param([string]$DependencyDirectory = (Join-Path $PSScriptRoot '..\build\deps'))
 
 $ErrorActionPreference = 'Stop'
-$version = '0.22.3'
+$version = '2dba476'
 $fork    = 'elic6699/LibRaw'
-$commit  = 'cf02d66eb5c19d4e46df7aee0582e47a4918509a'
-$expected = '003effd3f93e1b8d961b2bf42b34cd60768efd02d3dbc5e547be8c4cde4169c6'
+$commit  = '2dba47617082c23ac149d4840457c468f0f5e632'
+$expected = 'c708dee0419c81a9a41526ea354a9542470fe28978e6427681b8b48df27076ec'
 
 $DependencyDirectory = [IO.Path]::GetFullPath($DependencyDirectory)
 New-Item -ItemType Directory -Path $DependencyDirectory -Force | Out-Null
@@ -46,7 +46,7 @@ try {
             # engine/cmake/LibRaw.cmake overwrites exactly one file with the
             # X3Lumina OpenMP patch at configure time; that one may differ, and
             # only when it carries the marker.
-            if ($rel -eq 'src/postprocessing/postprocessing_utils.cpp' -and
+            if ($rel -in @('src/postprocessing/postprocessing_utils.cpp','src/preprocessing/subtract_black.cpp','src/preprocessing/raw2image.cpp') -and
                 (Get-Content -LiteralPath $target -Raw) -match '\(X3Lumina\)') { continue }
             $stream = $entry.Open()
             $hasher = [Security.Cryptography.SHA256]::Create()

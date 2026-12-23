@@ -274,6 +274,20 @@ struct spk_engine {
     // stocks is the whole point of this path, so re-uploading 431 kB on every
     // flip would be paying for the thing the LUT exists to avoid.
     std::unordered_map<std::string, gpu::BufferRef> print_lut_buffers;
+    struct GpuOutputTransform {
+        uint32_t src_cctf_mode = 4;
+        uint32_t dst_cctf_mode = 4;
+        uint32_t nl = 0;
+        uint32_t nh = 0;
+        bool lightness = true;
+        gpu::BufferRef mat_src_to_dst;
+        gpu::BufferRef m_to_xyz;
+        gpu::BufferRef m_to_rgb;
+        gpu::BufferRef cmax;
+        gpu::BufferRef k;
+        gpu::BufferRef dst_identity;
+    };
+    std::unordered_map<std::string, GpuOutputTransform> output_xform_cache;
     // The C_max tables `spk_output_transform` hands out, one per destination
     // colour space, as the float32 the caller's kernel reads.
     //
@@ -308,6 +322,7 @@ struct spk_engine {
         // process exit, after every parity case had already passed and been
         // printed, which is exactly the shape of failure a harness does not
         // see.
+        output_xform_cache.clear();
         print_lut_buffers.clear();
         delete gpu;
     }
@@ -999,6 +1014,70 @@ spk_session* spk_open(spk_engine* engine, const spk_image* input, const char* pa
     return open_frame(engine, frame, params_delta_json, out_json);
 }
 
+spk_status spk_update_source(spk_session* session, const spk_image* input) {
+    if (!session || !input || !input->data) {
+        g_error = "update_source: session and image are required";
+        return SPK_ERR_INVALID_ARG;
+    }
+    if (input->channels != 3 && input->channels != 4) {
+        g_error = "update_source: input image must have 3 or 4 channels";
+        return SPK_ERR_INVALID_ARG;
+    }
+    std::lock_guard<std::mutex> guard(session->lock);
+    g_error.clear();
+    if (input->width != session->source.w || input->height != session->source.h) {
+        g_error = "update_source: dimensions do not match open session";
+        return SPK_ERR_USER;
+    }
+
+    gpu::Gpu* gpu = session->engine->gpu;
+    const size_t rgb_bytes = size_t(input->width) * input->height * 3 * sizeof(float);
+    std::string error;
+    if (input->channels == 3) {
+        void* dst = session->source.buf ? gpu->contents(session->source.buf.get()) : nullptr;
+        if (dst && gpu->size_bytes(session->source.buf.get()) >= rgb_bytes) {
+            std::memcpy(dst, input->data, rgb_bytes);
+        } else {
+            gpu->begin_frame();
+            gpu::BufferRef buf = gpu->upload_file_backed(input->data, rgb_bytes, error);
+            gpu->end_frame();
+            if (!buf) { g_error = error; return SPK_ERR_GPU; }
+            session->source.buf = buf;
+        }
+    } else {
+        gpu->begin_frame();
+        const size_t in_bytes = size_t(input->width) * input->height * input->channels * sizeof(float);
+        gpu::BufferRef uploaded = gpu->upload(input->data, in_bytes, error);
+        gpu::BufferRef dst_buf = session->source.buf;
+        if (!dst_buf || gpu->size_bytes(dst_buf.get()) < rgb_bytes)
+            dst_buf = gpu->alloc_file_backed(rgb_bytes, error);
+        const uint32_t meta[2] = {uint32_t(size_t(input->width) * input->height), input->channels};
+        const bool ok = uploaded && dst_buf &&
+                        gpu->dispatch("spk_take_rgb",
+                                      {gpu::Arg::buf(uploaded), gpu::Arg::inline_bytes(meta, 2),
+                                       gpu::Arg::buf(dst_buf)},
+                                      size_t(input->width) * input->height, error) &&
+                        gpu->flush(error);
+        gpu->end_frame();
+        if (!ok) { g_error = error; return SPK_ERR_GPU; }
+        session->source.buf = dst_buf;
+    }
+
+    for (auto& kv : session->tiers) {
+        kv.second.image = Image{};
+        kv.second.image_long_edge = 0;
+        kv.second.negative = Image{};
+        kv.second.has_negative = false;
+        kv.second.overscan_frame_w = 0;
+        kv.second.overscan_frame_h = 0;
+        kv.second.applied_ev.reset();
+    }
+    session->meter.valid = false;
+    session->meter.key.clear();
+    session->scene_latitude.scene_key.clear();
+    return SPK_OK;
+}
+
 spk_session* spk_open_device(spk_engine* engine, const spk_device_image* input,
                              const char* params_delta_json, char** out_json) {
     if (!engine || !input || !input->buffer) { g_error = "engine or buffer is null"; return nullptr; }
@@ -1118,11 +1197,15 @@ bool negative_for(spk_session* session, const Tier& tier, Progress* progress, Im
     Image source;
     if (!tier_image(session, tier, source, error)) return false;
     // Every tier's node applies the frame's one EV (RFC-015 P.1).
-    if (!ensure_meter(session, error)) return false;
+    // Skip metering altogether when auto-exposure is disabled.
     const CameraParams& camera = session->params.camera;
-    session->pipeline->set_auto_exposure_ev(
-        camera.auto_exposure ? std::optional<double>(session->meter.evs.of(camera.auto_exposure_method))
-                             : std::nullopt);
+    if (camera.auto_exposure) {
+        if (!ensure_meter(session, error)) return false;
+        session->pipeline->set_auto_exposure_ev(
+            std::optional<double>(session->meter.evs.of(camera.auto_exposure_method)));
+    } else {
+        session->pipeline->set_auto_exposure_ev(std::nullopt);
+    }
     Image negative;
     if (!run_film_for(session, source, negative, progress, error)) return false;
     state.applied_ev = session->pipeline->last_auto_exposure_ev();
@@ -1194,8 +1277,140 @@ bool materialise(spk_session* session, const Image& rgb, spk_result* out, std::s
     return ok;
 }
 
+bool ensure_gpu_output_transform(spk_engine* engine, const std::string& src, const std::string& dst,
+                                 const spk_engine::GpuOutputTransform*& out, std::string& error) {
+    const std::string key = src + "->" + dst;
+    {
+        std::lock_guard<std::mutex> guard(engine->lock);
+        auto it = engine->output_xform_cache.find(key);
+        if (it != engine->output_xform_cache.end()) { out = &it->second; return true; }
+    }
+
+    const Colour& colour = engine->colour;
+    const Colour::Colourspace* src_space = nullptr;
+    const Colour::Colourspace* dst_space = nullptr;
+    if (!colour.colourspace(src, src_space, error)) { error = "source: " + error; return false; }
+    if (!colour.colourspace(dst, dst_space, error)) { error = "target: " + error; return false; }
+    if (!colour.known_cctf(src) || !colour.known_cctf(dst)) {
+        const std::string& bad = colour.known_cctf(src) ? dst : src;
+        error = "no transfer function baked for colour space '" + bad + "'";
+        return false;
+    }
+    if (src_space->whitepoint[1] == 0.0 || dst_space->whitepoint[1] == 0.0) {
+        const std::string& bad = src_space->whitepoint[1] == 0.0 ? src : dst;
+        error = "no whitepoint baked for colour space '" + bad + "'";
+        return false;
+    }
+
+    Mat3 mat;
+    if (!colour.matrix_RGB_to_RGB(src, dst, "CAT02", mat, error)) return false;
+    double mat_t[9];
+    transposed(mat, mat_t);
+
+    Mat3 ident;
+    if (!colour.matrix_RGB_to_RGB(dst, dst, "", ident, error)) return false;
+    double ident_t[9];
+    transposed(ident, ident_t);
+
+    const Cam16Setup* cached = nullptr;
+    if (!engine->setup_cache.cam16(colour, dst, cached, error)) return false;
+    double m2x[9], m2r[9];
+    row_major(cached->m_to_xyz, m2x);
+    row_major(cached->m_to_rgb, m2r);
+    const GamutCompressSpec og = GamutCompressSpec::output_default();
+    const double consts[22] = {
+        cached->F_L, cached->N_bb, cached->N_cb, cached->n, cached->z, cached->A_w,
+        cached->c, cached->N_c,
+        cached->l_grid.front(), cached->l_grid.back(),
+        cached->h_grid.front(), cached->h_grid[1] - cached->h_grid[0],
+        og.knee[0], og.knee[1], og.knee[2],
+        og.lightness_compression_active ? og.lightness_compression[0] : 0.0,
+        og.lightness_compression_active ? og.lightness_compression[1] : 1.0,
+        og.lightness_compression_active ? og.lightness_compression[2] : 1.0,
+        cached->white_Jp, cached->D_rgb[0], cached->D_rgb[1], cached->D_rgb[2],
+    };
+
+    spk_engine::GpuOutputTransform xf;
+    xf.src_cctf_mode = cctf_mode_for(src);
+    xf.dst_cctf_mode = cctf_mode_for(dst);
+    xf.nl = uint32_t(cached->l_grid.size());
+    xf.nh = uint32_t(cached->h_grid.size());
+    xf.lightness = og.lightness_compression_active;
+    gpu::Gpu* gpu = engine->gpu;
+    xf.mat_src_to_dst = gpu->upload_persistent_f32(mat_t, 9, error);
+    if (xf.mat_src_to_dst) xf.m_to_xyz = gpu->upload_persistent_f32(m2x, 9, error);
+    if (xf.m_to_xyz) xf.m_to_rgb = gpu->upload_persistent_f32(m2r, 9, error);
+    if (xf.m_to_rgb) xf.cmax = gpu->upload_persistent_f32(cached->c_max_table.data(), cached->c_max_table.size(), error);
+    if (xf.cmax) xf.k = gpu->upload_persistent_f32(consts, 22, error);
+    if (xf.k) xf.dst_identity = gpu->upload_persistent_f32(ident_t, 9, error);
+    if (!xf.dst_identity) return false;
+
+    std::lock_guard<std::mutex> guard(engine->lock);
+    auto res = engine->output_xform_cache.emplace(key, std::move(xf));
+    out = &res.first->second;
+    return true;
+}
+
+bool apply_gpu_output_transform(spk_session* session, const Image& in,
+                                const spk_engine::GpuOutputTransform& xf,
+                                Image& out, std::string& error) {
+    gpu::Gpu* gpu = session->engine->gpu;
+    Image cur = in;
+    if (session->params.io.output_cctf_encoding) {
+        Image lin_src;
+        lin_src.h = cur.h; lin_src.w = cur.w; lin_src.c = 3;
+        lin_src.buf = gpu->alloc(lin_src.bytes(), error);
+        if (!lin_src.buf) return false;
+        const uint32_t meta[2] = {uint32_t(cur.elements()), xf.src_cctf_mode};
+        if (!gpu->dispatch("spk_cctf_decode",
+                           {gpu::Arg::buf(cur.buf), gpu::Arg::inline_bytes(meta, 2),
+                            gpu::Arg::buf(lin_src.buf)},
+                           cur.elements(), error)) return false;
+        cur = lin_src;
+    }
+    {
+        Image lin_dst;
+        lin_dst.h = cur.h; lin_dst.w = cur.w; lin_dst.c = 3;
+        lin_dst.buf = gpu->alloc(lin_dst.bytes(), error);
+        if (!lin_dst.buf) return false;
+        const uint32_t n_px[1] = {uint32_t(cur.pixels())};
+        if (!gpu->dispatch("spk_matmul3",
+                           {gpu::Arg::buf(cur.buf), gpu::Arg::buf(xf.mat_src_to_dst),
+                            gpu::Arg::inline_bytes(n_px, 1), gpu::Arg::buf(lin_dst.buf)},
+                           cur.pixels(), error)) return false;
+        cur = lin_dst;
+    }
+    {
+        Image compressed;
+        compressed.h = cur.h; compressed.w = cur.w; compressed.c = 3;
+        compressed.buf = gpu->alloc(compressed.bytes(), error);
+        if (!compressed.buf) return false;
+        const uint32_t cmeta[4] = {uint32_t(cur.pixels()), xf.nl, xf.nh, xf.lightness ? 1u : 0u};
+        if (!gpu->dispatch("spk_cam16ucs_compress",
+                           {gpu::Arg::buf(cur.buf), gpu::Arg::buf(xf.m_to_xyz),
+                            gpu::Arg::buf(xf.m_to_rgb), gpu::Arg::buf(xf.cmax),
+                            gpu::Arg::buf(xf.k), gpu::Arg::inline_bytes(cmeta, 4),
+                            gpu::Arg::buf(compressed.buf)},
+                           cur.pixels(), error)) return false;
+        cur = compressed;
+    }
+    {
+        Image encoded;
+        encoded.h = cur.h; encoded.w = cur.w; encoded.c = 3;
+        encoded.buf = gpu->alloc(encoded.bytes(), error);
+        if (!encoded.buf) return false;
+        const uint32_t emeta[2] = {uint32_t(cur.pixels()), xf.dst_cctf_mode};
+        if (!gpu->dispatch("spk_cctf_encode_matrix",
+                           {gpu::Arg::buf(cur.buf), gpu::Arg::buf(xf.dst_identity),
+                            gpu::Arg::inline_bytes(emeta, 2), gpu::Arg::buf(encoded.buf)},
+                           cur.pixels(), error)) return false;
+        out = encoded;
+    }
+    return true;
+}
+
 spk_status render_tier(spk_session* session, const char* tier_name, bool use_reprint,
-                       spk_result* out) {
+                       const char* dst_color_space, spk_result* out) {
     if (!session || !out) { g_error = "session or result is null"; return SPK_ERR_INVALID_ARG; }
     const Tier* tier = find_tier(tier_name);
     if (!tier) {
@@ -1206,6 +1421,17 @@ spk_status render_tier(spk_session* session, const char* tier_name, bool use_rep
     std::lock_guard<std::mutex> guard(session->lock);
     g_error.clear();
     std::memset(out, 0, sizeof *out);
+
+    const spk_engine::GpuOutputTransform* gpu_xform = nullptr;
+    if (dst_color_space && *dst_color_space &&
+        session->params.io.output_color_space != dst_color_space) {
+        std::string xerr;
+        if (!ensure_gpu_output_transform(session->engine, session->params.io.output_color_space,
+                                         dst_color_space, gpu_xform, xerr)) {
+            g_error = xerr;
+            return SPK_ERR_USER;
+        }
+    }
 
     gpu::Gpu* gpu = session->engine->gpu;
     const auto started = std::chrono::steady_clock::now();
@@ -1248,6 +1474,11 @@ spk_status render_tier(spk_session* session, const char* tier_name, bool use_rep
         ok = session->pipeline->set_overscan_frame(state.overscan_frame_w, state.overscan_frame_h, error);
     }
     if (ok) ok = run_print_for(session, negative, rgb, &session->progress, error);
+    if (ok && gpu_xform) {
+        Image transformed;
+        ok = apply_gpu_output_transform(session, rgb, *gpu_xform, transformed, error);
+        if (ok) rgb = transformed;
+    }
     if (ok) ok = materialise(session, rgb, out, error);
     gpu->end_frame();
 
@@ -1268,11 +1499,17 @@ spk_status render_tier(spk_session* session, const char* tier_name, bool use_rep
 }  // namespace
 
 spk_status spk_reprint(spk_session* session, const char* tier, spk_result* out) {
-    return render_tier(session, tier, /*use_reprint=*/true, out);
+    return render_tier(session, tier, /*use_reprint=*/true, nullptr, out);
 }
 
 spk_status spk_render(spk_session* session, const char* tier, spk_result* out) {
-    return render_tier(session, tier, /*use_reprint=*/false, out);
+    return render_tier(session, tier, /*use_reprint=*/false, nullptr, out);
+}
+
+spk_status spk_render_to_space(spk_session* session, const char* tier,
+                               int32_t use_reprint, const char* dst_color_space,
+                               spk_result* out) {
+    return render_tier(session, tier, use_reprint != 0, dst_color_space, out);
 }
 
 }  // extern "C"

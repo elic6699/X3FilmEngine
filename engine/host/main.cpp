@@ -287,19 +287,51 @@ void package_pixels(const spk_result& r, const std::string& source_space, const 
     image.set("width", number(w));
     image.set("height", number(h));
     image.set("format", str(format));
-    if (format == "rgba16" && display.empty()) {
-        payload.resize(size_t(w) * h * 8);
+    std::string target;
+    if (!display.empty()) {
+        target = engine_space_name(display);
+        if (target.empty()) throw HostError{"bad_request", "display must be srgb, display-p3 or prophoto"};
+    }
+    const bool already_in_target = display.empty() || target == source_space;
+
+    if (format == "rgba16" && already_in_target) {
+        const size_t total_bytes = size_t(w) * h * 8;
+        payload.resize(total_bytes);
+#if defined(_WIN32) || (defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+        if (stride == w) {
+            std::memcpy(payload.data(), r.rgba16, total_bytes);
+        } else {
+            for (uint32_t y = 0; y < h; ++y) {
+                std::memcpy(&payload[size_t(y) * w * 8], r.rgba16 + size_t(y) * stride * 4, size_t(w) * 8);
+            }
+        }
+#else
         for (uint32_t y = 0; y < h; ++y) {
             const uint16_t* row = r.rgba16 + size_t(y) * stride * 4;
             uint8_t* out = &payload[size_t(y) * w * 8];
             for (size_t i = 0; i < size_t(w) * 4; ++i) { out[2 * i] = uint8_t(row[i]); out[2 * i + 1] = uint8_t(row[i] >> 8); }
         }
-        image.set("color_space", str(source_space));
+#endif
+        image.set("color_space", str(display.empty() ? source_space : target));
         image.set("row_bytes", number(double(w) * 8));
         return;
     }
-    const std::string target = engine_space_name(display);
-    if (target.empty()) throw HostError{"bad_request", "display must be srgb, display-p3 or prophoto"};
+    if (format == "rgba8" && already_in_target) {
+        payload.resize(size_t(w) * h * 4);
+        for (uint32_t y = 0; y < h; ++y) {
+            const uint16_t* row = r.rgba16 + size_t(y) * stride * 4;
+            uint8_t* out = &payload[size_t(y) * w * 4];
+            for (uint32_t x = 0; x < w; ++x) {
+                out[size_t(x) * 4 + 0] = uint8_t((uint32_t(row[size_t(x) * 4 + 0]) * 255u + 32767u) / 65535u);
+                out[size_t(x) * 4 + 1] = uint8_t((uint32_t(row[size_t(x) * 4 + 1]) * 255u + 32767u) / 65535u);
+                out[size_t(x) * 4 + 2] = uint8_t((uint32_t(row[size_t(x) * 4 + 2]) * 255u + 32767u) / 65535u);
+                out[size_t(x) * 4 + 3] = 255u;
+            }
+        }
+        image.set("row_bytes", number(double(w) * 4));
+        image.set("color_space", str(target));
+        return;
+    }
     const OutputTransform& t = transform(source_space, target);
     std::vector<float> lin;
     t.to_linear(r.rgba16, w, h, stride, lin);
@@ -371,7 +403,7 @@ Json m_hello(const Request&) {
     r.set("capabilities", std::move(caps));
     Json methods = Json::array();
     for (const char* m : {"hello", "ping", "shutdown", "params_schema", "print_lut_catalog", "memory_report",
-                          "probe", "thumbnail", "decode_raw_frame", "open", "open_pixels", "redecode", "close", "set_params", "get_params", "solve", "render",
+                          "probe", "thumbnail", "decode_raw_frame", "open", "open_pixels", "update_pixels", "redecode", "close", "set_params", "get_params", "solve", "render",
                           "scene_latitude", "overscan_geometry", "preview_stock_lut", "cancel", "progress",
                           "export_image", "export_cube", "export_di", "write_image"})
         methods.push(str(m));
@@ -781,6 +813,67 @@ std::string tier_of(const Json& params, const char* fallback) {
     return tier;
 }
 
+Json m_update_pixels(const Request& q) {
+    auto s = find_session(q.params);
+    const int width  = q.params.at("width").as_int(0);
+    const int height = q.params.at("height").as_int(0);
+    const std::string format = optional_string(q.params, "format", "rgb16le");
+    const std::string space  = optional_string(q.params, "space", "linear_prophoto");
+    if (width <= 0 || height <= 0 || uint32_t(width) != s->width || uint32_t(height) != s->height)
+        throw HostError{"bad_request", "update_pixels: dimensions must match session"};
+    const bool f32 = (format == "rgb32f");
+    if (!f32 && format != "rgb16le")
+        throw HostError{"unsupported", "update_pixels supports only rgb16le / rgb32f (linear_prophoto)"};
+    if (space != "linear_prophoto")
+        throw HostError{"unsupported", "update_pixels supports only linear_prophoto"};
+    const size_t need = size_t(width) * size_t(height) * 3 * (f32 ? 4 : 2);
+    if (q.payload.size() != need)
+        throw HostError{"bad_request", "update_pixels: payload size mismatch"};
+
+    const auto t0 = Clock::now();
+    std::vector<float> tmp_rgb;
+    const float* rgb_ptr = nullptr;
+    if (f32) {
+        if ((reinterpret_cast<size_t>(q.payload.data()) % alignof(float)) == 0) {
+            rgb_ptr = reinterpret_cast<const float*>(q.payload.data());
+        } else {
+            tmp_rgb.resize(size_t(width) * size_t(height) * 3);
+            std::memcpy(tmp_rgb.data(), q.payload.data(), need);
+            rgb_ptr = tmp_rgb.data();
+        }
+    } else {
+        const size_t count = size_t(width) * size_t(height) * 3;
+        tmp_rgb.resize(count);
+        const uint8_t* p = q.payload.data();
+        for (size_t i = 0; i < count; ++i) {
+            const uint32_t v = uint32_t(p[2 * i]) | (uint32_t(p[2 * i + 1]) << 8);
+            tmp_rgb[i] = float(v) * (1.0f / 65535.0f);
+        }
+        rgb_ptr = tmp_rgb.data();
+    }
+    const double ingest_ms = ms_since(t0);
+
+    const auto t1 = Clock::now();
+    spk_image img{};
+    img.data = rgb_ptr;
+    img.width = uint32_t(width);
+    img.height = uint32_t(height);
+    img.channels = 3;
+    const spk_status st = spk_update_source(s->handle, &img);
+    if (st != SPK_OK) engine_fail(st, "update_pixels");
+    const double update_ms = ms_since(t1);
+
+    Json r = Json::object();
+    r.set("session", str(s->id));
+    r.set("width", number(width));
+    r.set("height", number(height));
+    Json timings = Json::object();
+    timings.set("ingest", number(ingest_ms));
+    timings.set("update", number(update_ms));
+    r.set("timings_ms", std::move(timings));
+    return r;
+}
+
 Json m_render(const Request& q, std::vector<uint8_t>& payload) {
     auto s = find_session(q.params);
     const std::string tier = tier_of(q.params, "preview");
@@ -789,24 +882,36 @@ Json m_render(const Request& q, std::vector<uint8_t>& payload) {
     Running running(s->id, progress_id);
     progress_event(*s, progress_id, 0.0, "render");
     const auto t0 = Clock::now();
+    const std::string format = optional_string(q.params, "format", "rgba8");
+    std::string display = optional_string(q.params, "display");
+    if (format == "rgba8" && display.empty()) display = "srgb";
+    std::string gpu_target;
+    if (!display.empty()) {
+        const std::string target = engine_space_name(display);
+        if (!target.empty() && target != s->output_space) gpu_target = target;
+    }
+
     Result result;
     bool reprinted = false;
     spk_status st = SPK_ERR_USER;
+    const char* dst_cs = gpu_target.empty() ? nullptr : gpu_target.c_str();
     if (want_reprint) {
-        st = spk_reprint(s->handle, tier.c_str(), &result.r);
-        reprinted = st == SPK_OK;
+        st = spk_render_to_space(s->handle, tier.c_str(), /*use_reprint=*/1, dst_cs, &result.r);
+        reprinted = st == SPK_OK && result.r.reprint != 0;
         if (st == SPK_ERR_CANCELLED) engine_fail(st, "reprint");
     }
-    if (!reprinted) {
+    if (st != SPK_OK) {
         result.r = spk_result{};
-        st = spk_render(s->handle, tier.c_str(), &result.r);
+        st = spk_render_to_space(s->handle, tier.c_str(), /*use_reprint=*/0, dst_cs, &result.r);
         if (st != SPK_OK) engine_fail(st, "render");
+        reprinted = false;
     }
     const double render_ms = ms_since(t0);
     progress_event(*s, progress_id, 0.9, "transform");
     const auto t1 = Clock::now();
     Json image;
-    package_pixels(result.r, s->output_space, q.params, image, payload);
+    const std::string& result_space = gpu_target.empty() ? s->output_space : gpu_target;
+    package_pixels(result.r, result_space, q.params, image, payload);
     Json r = Json::object();
     r.set("image", std::move(image));
     r.set("tier", str(tier));
@@ -1810,6 +1915,7 @@ void dispatch(const Request& q) {
     else if (m == "decode_raw_frame") result = m_decode_raw_frame(q, payload);
     else if (m == "open") result = m_open(q);
     else if (m == "open_pixels") result = m_open_pixels(q);
+    else if (m == "update_pixels") result = m_update_pixels(q);
     else if (m == "close") result = m_close(q);
     else if (m == "redecode") result = m_redecode(q);
     else if (m == "set_params") result = m_set_params(q);

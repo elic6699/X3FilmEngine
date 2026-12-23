@@ -4,7 +4,7 @@
 # 钉在 commit cf02d66e（= 上游 0.22.3 tag 的树，tree e1ff88e6）。fork 的意义是后续
 # X3Lumina 需要的 LibRaw 侧改动直接提交在 fork 上，不再只靠 engine/patches 覆盖；
 # 但覆盖机制暂时保留（见下），因为 OpenMP 那两处 pragma 还没进 fork。
-set(SPEKTRALAB_LIBRAW_SOURCE "${SPEKTRALAB_DEPS_DIR}/LibRaw-0.22.3" CACHE PATH "LibRaw source from the elic6699/LibRaw fork (0.22.3 base)")
+set(SPEKTRALAB_LIBRAW_SOURCE "${SPEKTRALAB_DEPS_DIR}/LibRaw-2dba476" CACHE PATH "LibRaw source from the elic6699/LibRaw fork (0.22.3 base)")
 if(NOT EXISTS "${SPEKTRALAB_LIBRAW_SOURCE}/libraw/libraw.h")
     message(FATAL_ERROR "Native RAW requires the pinned LibRaw (fork elic6699/LibRaw @ 0.22.3); run engine/setup-libraw.ps1 (Windows) or engine/setup-libraw.sh (POSIX) and set SPEKTRALAB_LIBRAW_SOURCE")
 endif()
@@ -66,10 +66,10 @@ unset(_spk_patch_names)
 unset(_spk_patch_targets)
 file(STRINGS "${SPEKTRALAB_LIBRAW_SOURCE}/libraw/libraw_version.h" libraw_version REGEX "^#define LIBRAW_(MAJOR|MINOR|PATCH)_VERSION")
 list(FIND libraw_version "#define LIBRAW_MAJOR_VERSION 0" libraw_major)
-list(FIND libraw_version "#define LIBRAW_MINOR_VERSION 22" libraw_minor)
-list(FIND libraw_version "#define LIBRAW_PATCH_VERSION 3" libraw_patch)
-if(libraw_major EQUAL -1 OR libraw_minor EQUAL -1 OR libraw_patch EQUAL -1)
-    message(FATAL_ERROR "This RAW integration is validated with LibRaw 0.22.3 (fork elic6699/LibRaw) only")
+list(FIND libraw_version "#define LIBRAW_MINOR_VERSION 23" libraw_minor_23)
+list(FIND libraw_version "#define LIBRAW_MINOR_VERSION 22" libraw_minor_22)
+if(libraw_major EQUAL -1 OR (libraw_minor_23 EQUAL -1 AND libraw_minor_22 EQUAL -1))
+    message(FATAL_ERROR "This RAW integration is validated with LibRaw 0.22.x / 0.23.0-Snapshot202611 (fork elic6699/LibRaw) only")
 endif()
 file(GLOB_RECURSE libraw_sources CONFIGURE_DEPENDS "${SPEKTRALAB_LIBRAW_SOURCE}/src/*.cpp")
 # *_ph.cpp are replacement placeholders for LibRaw's no-postprocessing build,

@@ -482,11 +482,11 @@ int LibRaw::raw2image_ex(int do_subtract_black)
           int IO_fheight = IO_fwidth - 1;
 
           int row, col;
-          for (row = 0; row < S.height; row++)
+          for (row = 0; row < S.height && row + S.top_margin < S.raw_height; row++)
           {
-            for (col = 0; col < S.width; col++)
+            for (col = 0; col < S.width && col + S.left_margin < S.raw_width; col++)
             {
-              int r, c;
+              unsigned r, c;
               if (libraw_internal_data.unpacker_data.fuji_layout)
               {
                 r = IO.fuji_width - 1 - col + (row >> 1);
@@ -498,21 +498,24 @@ int LibRaw::raw2image_ex(int do_subtract_black)
                 c = row + ((col + 1) >> 1);
               }
 
-              unsigned short val =
-                  imgdata.rawdata
-                      .raw_image[(row + S.top_margin) * S.raw_pitch / 2 +
-                                 (col + S.left_margin)];
-              int cc = FCF(row, col);
-              if (val > cblack[cc])
+              if ((r >> IO.shrink) < alloc_height && (c >> IO.shrink) < alloc_width)
               {
-                val -= cblack[cc];
-                if (dmax < val)
-                  dmax = val;
+                unsigned short val =
+                    imgdata.rawdata
+                        .raw_image[(row + S.top_margin) * S.raw_pitch / 2 +
+                                   (col + S.left_margin)];
+                int cc = FCF(row, col);
+                if (val > cblack[cc])
+                {
+                  val -= cblack[cc];
+                  if (dmax < val)
+                    dmax = val;
+                }
+                else
+                  val = 0;
+                imgdata.image[((r) >> IO.shrink) * alloc_width +
+                              ((c) >> IO.shrink)][cc] = val;
               }
-              else
-                val = 0;
-              imgdata.image[((r) >> IO.shrink) * alloc_width +
-                            ((c) >> IO.shrink)][cc] = val;
             }
           }
           S.height = IO_fheight;

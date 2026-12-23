@@ -343,15 +343,24 @@ bool apply_lensfun(FloatImage& frame, const Metadata& meta,
     lfModifier mod(lens, crop, int(frame.width), int(frame.height));
     int flags = mod.Initialize(lens, LF_PF_F32, focal, aperture, 1000.0f,
                                1.0f, lens->Type, request, false);
-    out.flags = flags;
 
     if (cams) lf_free(cams);
     if (lenses) lf_free(lenses);
 
     if (flags == 0) {
+        out.flags = 0;
         out.reason = "profile has no calibration for this focal/aperture";
         return finish(true);
     }
+    if (flags & (LF_MODIFY_DISTORTION | LF_MODIFY_TCA)) {
+        const float auto_scale = mod.GetAutoScale(false);
+        if (std::isfinite(auto_scale) && auto_scale > 0.5f && auto_scale < 2.0f) {
+            if (mod.AddCoordCallbackScale(auto_scale, false)) {
+                flags |= LF_MODIFY_SCALE;
+            }
+        }
+    }
+    out.flags = flags;
     out.supported = true;
 
     const int w = int(frame.width), h = int(frame.height);
